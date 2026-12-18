@@ -66,8 +66,10 @@ export function ApportionInvitationLog({ invitations, currentIdentifier, formatD
     const expired = entry.status === "pending" && new Date(entry.expiresAt).getTime() <= now;
     return { ...entry, status: localStatuses[entry.id] ?? (expired ? "expired" : entry.status), statusUpdatedAt: expired ? entry.expiresAt : entry.statusUpdatedAt };
   });
-  const pending = entries.filter((entry) => entry.status === "pending").sort((first, second) => first.expiresAt.localeCompare(second.expiresAt));
-  const completed = entries.filter((entry) => entry.status !== "pending" && entry.status !== "accepted").sort((first, second) => second.statusUpdatedAt.localeCompare(first.statusUpdatedAt));
+  const lastOccurrenceEnd = (entry: ApportionInvitation) => Math.max(...entry.occurrences.map((occurrence) => new Date(occurrence.slotEndsAt).getTime()), 0);
+  const isUpcoming = (entry: ApportionInvitation) => entry.status === "pending" || (entry.status === "accepted" && lastOccurrenceEnd(entry) > now);
+  const pending = entries.filter(isUpcoming).sort((first, second) => first.expiresAt.localeCompare(second.expiresAt));
+  const completed = entries.filter((entry) => !isUpcoming(entry)).sort((first, second) => second.statusUpdatedAt.localeCompare(first.statusUpdatedAt));
   const pendingPages = Math.max(1, Math.ceil(pending.length / PAGE_SIZE));
   const completedPages = Math.max(1, Math.ceil(completed.length / PAGE_SIZE));
   useEffect(() => setPendingPage((page) => Math.min(page, pendingPages - 1)), [pendingPages]);
@@ -87,7 +89,8 @@ export function ApportionInvitationLog({ invitations, currentIdentifier, formatD
   async function act(entry: ApportionInvitation, action: "accept" | "decline" | "cancel", reason?: string) {
     if (action === "cancel" && !reason) { setCancellationTarget(entry); return; }
     if (pendingRef.current) return "Another update is in progress. Please retry.";
-    if (entry.status !== "pending" || !currentIdentifier || new Date(entry.expiresAt).getTime() <= Date.now()) return "This invitation is no longer pending. Refresh the log.";
+    const canChange = entry.status === "pending" ? new Date(entry.expiresAt).getTime() > Date.now() : entry.status === "accepted" && action !== "accept";
+    if (!canChange || !currentIdentifier) return "This invitation can no longer be changed. Refresh the log.";
     const allowed = action === "cancel" ? matchApportionIdentity(entry.ownerIdentifier, currentIdentifier) : matchApportionIdentity(entry.requesterIdentifier, currentIdentifier);
     if (!allowed) return "You cannot update this invitation.";
     pendingRef.current = true;
@@ -136,9 +139,9 @@ export function ApportionInvitationLog({ invitations, currentIdentifier, formatD
             <td data-label="Contact"><strong>{outgoing ? entry.requesterName : entry.assignedStaffName || "Assigned provider"}</strong><span>{phone}</span></td>
             <td data-label="Notes">{entry.notes || "-"}{entry.messages?.map((message) => <p key={message.id}>{message.authorIdentifier} · {formatDateTime(message.createdAt)}: {message.body}</p>)}</td>
             <td data-label="Status"><strong>{entry.status === "pending" ? outgoing ? "Pending Acceptance" : "Pending invitation" : entry.status.charAt(0).toUpperCase() + entry.status.slice(1)}</strong>
-              {entry.status === "pending" ? <><span>Expires <time dateTime={entry.expiresAt}>{formatDateTime(entry.expiresAt)}</time></span>
+              {entry.status === "pending" || entry.status === "accepted" ? <>{entry.status === "pending" ? <span>Expires <time dateTime={entry.expiresAt}>{formatDateTime(entry.expiresAt)}</time></span> : null}
                 <div className="inline-actions apportion-invitation-actions">
-                  {incoming ? <><button className="button small-button" disabled={updatingId !== null} type="button" onClick={() => void act(entry, "accept")}><Check aria-hidden="true" size={16} />Accept</button><button className="button-secondary small-button" disabled={updatingId !== null} type="button" onClick={() => void act(entry, "decline")}><X aria-hidden="true" size={16} />Decline</button></> : null}
+                  {incoming ? <>{entry.status === "pending" ? <button className="button small-button" disabled={updatingId !== null} type="button" onClick={() => void act(entry, "accept")}><Check aria-hidden="true" size={16} />Accept</button> : null}<button className="button-secondary small-button" disabled={updatingId !== null} type="button" onClick={() => void act(entry, "decline")}><X aria-hidden="true" size={16} />Decline</button></> : null}
                   {outgoing ? <button className="button-secondary small-button" disabled={updatingId !== null} type="button" onClick={() => void act(entry, "cancel")}><X aria-hidden="true" size={16} />Cancel</button> : null}
                   {updatingId === entry.id ? <span role="status">Updating...</span> : null}
                 </div>
@@ -154,7 +157,7 @@ export function ApportionInvitationLog({ invitations, currentIdentifier, formatD
     {cancellationTarget ? <ApportionCancellationDialog onClose={() => setCancellationTarget(null)} onConfirm={(reason) => act(cancellationTarget, "cancel", reason)} /> : null}
     <h2 id="apportion-invitation-heading">Invitations</h2>
     {feedback ? <p className="muted-text" role="status">{feedback}</p> : null}
-    {renderList(pending, pendingPage, pendingPages, setPendingPage, "Pending invitations")}
+    {renderList(pending, pendingPage, pendingPages, setPendingPage, "Upcoming invitations")}
     {renderList(completed, completedPage, completedPages, setCompletedPage, "Completed invitations")}
   </section>;
 }

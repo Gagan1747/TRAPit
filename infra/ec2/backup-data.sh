@@ -27,6 +27,12 @@ BACKUP_FILE="${BACKUP_DIR}/testing-workspace-${TIMESTAMP}.json"
 cp "${DATA_FILE}" "${BACKUP_FILE}"
 echo "Backed up ${DATA_FILE} to ${BACKUP_FILE}."
 
+for EXTRA_NAME in apportion-appointments.json notification-state.json payout-accounts.json terms-consent.json user-category-state.json whatsapp-inbox.json; do
+  if [ -f "${DATA_DIR}/${EXTRA_NAME}" ]; then
+    cp "${DATA_DIR}/${EXTRA_NAME}" "${BACKUP_DIR}/${EXTRA_NAME%.json}-${TIMESTAMP}.json"
+  fi
+done
+
 if [ -n "${TRAPIT_BACKUP_S3_URI:-}" ]; then
   aws s3 cp "${BACKUP_FILE}" "${TRAPIT_BACKUP_S3_URI%/}/$(basename "${BACKUP_FILE}")"
   echo "Uploaded backup to ${TRAPIT_BACKUP_S3_URI%/}/$(basename "${BACKUP_FILE}")."

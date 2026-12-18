@@ -7,7 +7,7 @@ import {
   type NormalUserCategory,
 } from "@trapit/auth";
 
-import { getUpgradeTargetCategory } from "./user-category-store";
+import { getScheduledTestLimit, getUpgradeTargetCategory } from "./user-category-store";
 
 function formatLimitMessage(featureName: string, category: NormalUserCategory, nextCategory: NormalUserCategory | null) {
   if (!nextCategory) {
@@ -102,10 +102,11 @@ export function assertCanSchedulePoll(
   }
 }
 
-export function assertCanScheduleTest(category: NormalUserCategory, scheduledTestsThisMonth: number) {
+export function assertCanScheduleTest(category: NormalUserCategory, scheduledTestsThisPeriod: number, periodStartsAt?: string | null) {
   const definition = getNormalUserCategoryDefinition(category);
+  const limit = getScheduledTestLimit(category, periodStartsAt);
 
-  if (scheduledTestsThisMonth >= definition.test.maxScheduledTestsPerMonth) {
+  if (scheduledTestsThisPeriod >= limit) {
     throwLimitExceeded(
       "Test - Schedule Test",
       category,

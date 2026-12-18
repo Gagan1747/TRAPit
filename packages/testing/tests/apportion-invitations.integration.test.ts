@@ -550,6 +550,7 @@ describe("Apportion invitations", () => {
         expect.objectContaining({ type: "text", parameter_name: "date_and_time" }),
         { type: "text", parameter_name: "service_name", text: "Therapy" },
         { type: "text", parameter_name: "address", text: "Main, Main Street" },
+        { type: "text", parameter_name: "notes", text: "No notes" },
       ]);
 
       fetchMock.mockClear();
@@ -580,18 +581,38 @@ describe("Apportion invitations", () => {
           language: { code: "en" },
         },
       });
-      expect(invitationCall.template.components[0].parameters).toEqual([
+      const invitationBody = invitationCall.template.components.find((component: { type: string }) => component.type === "body");
+      expect(invitationBody.parameters).toEqual([
         { type: "text", parameter_name: "requester_name", text: "Customer" },
         { type: "text", parameter_name: "owner_staff_name", text: "Clinic" },
         { type: "text", parameter_name: "owner_staff_number", text: "+919222222222" },
         expect.objectContaining({ type: "text", parameter_name: "date_and_time" }),
         { type: "text", parameter_name: "service_name", text: "Therapy" },
-        { type: "text", parameter_name: "address", text: "Main, Main Street" },
+        { type: "text", parameter_name: "address", text: "Main, Main Street - https://www.google.com/maps/search/?api=1&query=Main%20Street" },
       ]);
     } finally {
       globalThis.fetch = originalFetch;
       vi.stubEnv("WHATSAPP_PHONE_NUMBER_ID", "");
       vi.stubEnv("WHATSAPP_ACCESS_TOKEN", "");
     }
+  });
+
+  it("books auto-accepted invitations immediately and lets the invitee decline or the owner cancel afterwards", async () => {
+    const accepted = await store.createApportionInvitation({ ...input(), autoAccept: true });
+    expect(accepted.status).toBe("accepted");
+    let saved = await persisted();
+    expect(saved.appointments).toHaveLength(1);
+    expect(saved.appointments[0].sourceInvitationId).toBe(accepted.id);
+
+    await respond(accepted.id, "decline", "9444444444");
+    saved = await persisted();
+    expect(saved.invitations[0].status).toBe("declined");
+    expect(saved.appointments[0].currentStatus).toBe("cancelled");
+
+    const second = await store.createApportionInvitation({ ...input(["2026-10-06"]), autoAccept: true });
+    await respond(second.id, "cancel", "9111111111");
+    saved = await persisted();
+    expect(saved.invitations.find((entry: { id: string }) => entry.id === second.id).status).toBe("cancelled");
+    expect(saved.appointments.filter((entry: { currentStatus: string }) => entry.currentStatus === "cancelled")).toHaveLength(2);
   });
 });

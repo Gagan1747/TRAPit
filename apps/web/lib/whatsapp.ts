@@ -18,6 +18,39 @@ const DEFAULT_BOOKED_PARAM_NAMES = [
   "date_and_time",
   "service_name",
   "address",
+  "notes",
+] as const;
+
+const DEFAULT_CANCELLED_BY_USER_TEMPLATE = "appointment_cancelled_by_user";
+const DEFAULT_CANCELLED_BY_OWNER_TEMPLATE = "appointment_cancelled_by_owner";
+const DEFAULT_PAYMENT_PROCESSED_TEMPLATE = "payment_processed_on_trapit";
+
+// {{reason}} follows {{address}} in both cancellation templates.
+const DEFAULT_CANCELLED_BY_USER_PARAM_NAMES = [
+  "owner_staff_name",
+  "requester_name",
+  "requester_phone_number",
+  "date_and_time",
+  "service_name",
+  "address",
+  "reason",
+] as const;
+
+const DEFAULT_CANCELLED_BY_OWNER_PARAM_NAMES = [
+  "requester_name",
+  "owner_staff_name",
+  "owner_staff_number",
+  "date_and_time",
+  "service_name",
+  "address",
+  "reason",
+] as const;
+
+const DEFAULT_PAYMENT_PROCESSED_PARAM_NAMES = [
+  "participant_name",
+  "group_name",
+  "amount",
+  "transaction_id",
 ] as const;
 
 const DEFAULT_INVITATION_PARAM_NAMES = [
@@ -35,6 +68,8 @@ const DEFAULT_INSTANT_TEST_PARAM_NAMES = [
   "test_creator_number",
   "test_name",
   "test_group",
+  "test_link",
+  "group_link",
 ] as const;
 
 const DEFAULT_RAPID_TEST_PARAM_NAMES = [
@@ -43,6 +78,8 @@ const DEFAULT_RAPID_TEST_PARAM_NAMES = [
   "test_creator_number",
   "test_name",
   "test_group",
+  "test_link",
+  "group_link",
 ] as const;
 
 const DEFAULT_SCHEDULED_TEST_PARAM_NAMES = [
@@ -52,6 +89,8 @@ const DEFAULT_SCHEDULED_TEST_PARAM_NAMES = [
   "date_and_time",
   "test_name",
   "test_group",
+  "test_link",
+  "group_link",
 ] as const;
 
 export type WhatsAppSendResult = {
@@ -585,6 +624,7 @@ export async function sendAppointmentBookedWhatsAppNotification(appointment: {
   requesterPhone: string | null;
   serviceName?: string | null;
   startsAt: string;
+  notes?: string | null;
 }): Promise<WhatsAppSendResult> {
   const config = getWhatsAppConfig();
   if (!config.configured) {
@@ -612,6 +652,7 @@ export async function sendAppointmentBookedWhatsAppNotification(appointment: {
     formatAppointmentDateTime(appointment.startsAt, appointment.justAddToList, appointment.bookedQueuePosition),
     appointment.serviceName?.trim() || "Consultation",
     formatLocationDisplay(appointment.locationName, appointment.locationAddress, appointment.locationLink),
+    sanitizeWhatsAppTemplateParam(appointment.notes, "No notes"),
   ];
 
   return sendWhatsAppTemplateMessage({
@@ -711,11 +752,13 @@ export async function sendAppointmentInvitationWhatsAppNotification(invitation: 
  * Sends `instant_test_scheduled_on_trapit` when an Instant Test is scheduled.
  */
 export async function sendInstantTestScheduledWhatsAppNotification(input: {
+  groupLink?: string | null;
   participantName: string;
   participantPhone: string;
   testCreatorName: string;
   testCreatorNumber: string;
   testGroup: string;
+  testLink?: string | null;
   testName: string;
 }): Promise<WhatsAppSendResult> {
   const config = getWhatsAppConfig();
@@ -734,6 +777,8 @@ export async function sendInstantTestScheduledWhatsAppNotification(input: {
     input.testCreatorNumber?.trim() || "—",
     input.testName?.trim() || "Instant Test",
     input.testGroup?.trim() || "Group",
+    input.testLink?.trim() || "—",
+    input.groupLink?.trim() || "—",
   ];
 
   return sendWhatsAppTemplateMessage({
@@ -750,11 +795,13 @@ export async function sendInstantTestScheduledWhatsAppNotification(input: {
  * Sends `rapid_test_scheduled` when a Rapid Test is scheduled.
  */
 export async function sendRapidTestScheduledWhatsAppNotification(input: {
+  groupLink?: string | null;
   participantName: string;
   participantPhone: string;
   testCreatorName: string;
   testCreatorNumber: string;
   testGroup: string;
+  testLink?: string | null;
   testName: string;
 }): Promise<WhatsAppSendResult> {
   const config = getWhatsAppConfig();
@@ -773,6 +820,8 @@ export async function sendRapidTestScheduledWhatsAppNotification(input: {
     input.testCreatorNumber?.trim() || "—",
     input.testName?.trim() || "Rapid Test",
     input.testGroup?.trim() || "Group",
+    input.testLink?.trim() || "—",
+    input.groupLink?.trim() || "—",
   ];
 
   return sendWhatsAppTemplateMessage({
@@ -789,12 +838,14 @@ export async function sendRapidTestScheduledWhatsAppNotification(input: {
  * Sends `test_scheduled_on_trapit` for a Standard Test (20 minutes before scheduled start time).
  */
 export async function sendStandardTestScheduledWhatsAppNotification(input: {
+  groupLink?: string | null;
   participantName: string;
   participantPhone: string;
   startsAt: string;
   testCreatorName: string;
   testCreatorNumber: string;
   testGroup: string;
+  testLink?: string | null;
   testName: string;
 }): Promise<WhatsAppSendResult> {
   const config = getWhatsAppConfig();
@@ -814,6 +865,8 @@ export async function sendStandardTestScheduledWhatsAppNotification(input: {
     formatShortDateTimeIst(input.startsAt),
     input.testName?.trim() || "Scheduled Test",
     input.testGroup?.trim() || "Group",
+    input.testLink?.trim() || "—",
+    input.groupLink?.trim() || "—",
   ];
 
   return sendWhatsAppTemplateMessage({
@@ -823,5 +876,163 @@ export async function sendStandardTestScheduledWhatsAppNotification(input: {
       name,
       value: values[index] ?? "—",
     })),
+  });
+}
+
+/**
+ * Sends a free-form reply. Meta only delivers these inside the 24-hour customer service window
+ * that opens when the user last messaged the TRAPit number.
+ */
+export async function sendWhatsAppTextMessage(input: {
+  body: string;
+  recipientPhone: string;
+}): Promise<WhatsAppSendResult> {
+  const config = getWhatsAppConfig();
+  if (!config.configured) {
+    return { sent: false, reason: "unconfigured" };
+  }
+
+  const to = normalizeWhatsAppPhone(input.recipientPhone, config.countryCode);
+  if (!to) {
+    return { sent: false, reason: "invalid-phone" };
+  }
+
+  try {
+    const response = await fetch(
+      `https://graph.facebook.com/${encodeURIComponent(config.apiVersion)}/${encodeURIComponent(config.phoneNumberId)}/messages`,
+      {
+        body: JSON.stringify({
+          messaging_product: "whatsapp",
+          text: { body: input.body, preview_url: true },
+          to,
+          type: "text",
+        }),
+        headers: { Authorization: `Bearer ${config.accessToken}`, "Content-Type": "application/json" },
+        method: "POST",
+      },
+    );
+    const payload = (await response.json().catch(() => ({}))) as {
+      error?: { message?: string };
+      messages?: Array<{ id?: string }>;
+    };
+
+    if (!response.ok) {
+      return { sent: false, reason: "api-error", error: payload.error?.message || `WhatsApp API failed with HTTP ${response.status}` };
+    }
+
+    return { sent: true, messageId: payload.messages?.[0]?.id ?? null };
+  } catch (error) {
+    return { sent: false, reason: "network-error", error: error instanceof Error ? error.message : "Unknown WhatsApp network error" };
+  }
+}
+
+type CancelledAppointmentInput = {
+  assignedStaffIdentifier?: string | null;
+  assignedStaffName?: string | null;
+  assignedStaffPhone?: string | null;
+  locationAddress: string;
+  locationLink?: string | null;
+  locationName: string;
+  ownerIdentifier: string;
+  ownerName: string | null;
+  reason: string;
+  requesterIdentifier: string;
+  requesterName: string;
+  requesterPhone?: string | null;
+  serviceName?: string | null;
+  startsAt: string;
+};
+
+/**
+ * Sends `appointment_cancelled_by_user` to the assigned staff (or the owner) when the requester cancels.
+ * Body variables, in order: owner_staff_name, requester_name, requester_phone_number, date_and_time, service_name, address, reason.
+ */
+export async function sendAppointmentCancelledByUserWhatsAppNotification(appointment: CancelledAppointmentInput): Promise<WhatsAppSendResult> {
+  const hasAssignedStaff = Boolean(appointment.assignedStaffIdentifier?.trim());
+  const recipientPhone = hasAssignedStaff
+    ? appointment.assignedStaffPhone?.trim() || appointment.assignedStaffIdentifier?.trim()
+    : appointment.ownerIdentifier.trim();
+  const recipientName = hasAssignedStaff
+    ? appointment.assignedStaffName?.trim() || appointment.ownerName?.trim() || "Team Member"
+    : appointment.ownerName?.trim() || "Business Owner";
+  const paramNames = parseConfiguredParamNames(
+    process.env.WHATSAPP_CANCELLED_BY_USER_PARAM_NAMES,
+    DEFAULT_CANCELLED_BY_USER_PARAM_NAMES,
+  );
+  const values = [
+    recipientName,
+    appointment.requesterName?.trim() || "Customer",
+    appointment.requesterPhone?.trim() || appointment.requesterIdentifier.trim(),
+    formatShortDateTimeIst(appointment.startsAt),
+    appointment.serviceName?.trim() || "Consultation",
+    formatLocationDisplay(appointment.locationName, appointment.locationAddress, appointment.locationLink),
+    sanitizeWhatsAppTemplateParam(appointment.reason),
+  ];
+
+  return sendWhatsAppTemplateMessage({
+    recipientPhone,
+    templateName: process.env.WHATSAPP_TEMPLATE_CANCELLED_BY_USER?.trim() || DEFAULT_CANCELLED_BY_USER_TEMPLATE,
+    parameters: paramNames.map((name, index) => ({ name, value: values[index] ?? "—" })),
+  });
+}
+
+/**
+ * Sends `appointment_cancelled_by_owner` to the requester when the owner or staff cancels.
+ * Body variables, in order: requester_name, owner_staff_name, owner_staff_number, date_and_time, service_name, address, reason.
+ */
+export async function sendAppointmentCancelledByOwnerWhatsAppNotification(appointment: CancelledAppointmentInput): Promise<WhatsAppSendResult> {
+  const requesterName = appointment.requesterName?.trim();
+  const senderName = appointment.assignedStaffName?.trim() || appointment.ownerName?.trim() || "Business Owner";
+  const senderNumber = appointment.assignedStaffPhone?.trim()
+    || appointment.assignedStaffIdentifier?.trim()
+    || appointment.ownerIdentifier.trim()
+    || "—";
+  const paramNames = parseConfiguredParamNames(
+    process.env.WHATSAPP_CANCELLED_BY_OWNER_PARAM_NAMES,
+    DEFAULT_CANCELLED_BY_OWNER_PARAM_NAMES,
+  );
+  const values = [
+    !requesterName || requesterName.toLowerCase() === "unregistered" ? "There" : requesterName,
+    senderName,
+    senderNumber,
+    formatShortDateTimeIst(appointment.startsAt),
+    appointment.serviceName?.trim() || "Consultation",
+    formatLocationDisplay(appointment.locationName, appointment.locationAddress, appointment.locationLink),
+    sanitizeWhatsAppTemplateParam(appointment.reason),
+  ];
+
+  return sendWhatsAppTemplateMessage({
+    recipientPhone: appointment.requesterPhone?.trim() || appointment.requesterIdentifier,
+    templateName: process.env.WHATSAPP_TEMPLATE_CANCELLED_BY_OWNER?.trim() || DEFAULT_CANCELLED_BY_OWNER_TEMPLATE,
+    parameters: paramNames.map((name, index) => ({ name, value: values[index] ?? "—" })),
+  });
+}
+
+/**
+ * Sends `payment_processed_on_trapit` once a group payment has settled.
+ * Body variables, in order: participant_name, group_name, amount, transaction_id.
+ */
+export async function sendGroupPaymentProcessedWhatsAppNotification(input: {
+  amountInr: number;
+  groupName: string;
+  participantName: string | null;
+  participantPhone: string;
+  transactionId: string | null;
+}): Promise<WhatsAppSendResult> {
+  const paramNames = parseConfiguredParamNames(
+    process.env.WHATSAPP_PAYMENT_PROCESSED_PARAM_NAMES,
+    DEFAULT_PAYMENT_PROCESSED_PARAM_NAMES,
+  );
+  const values = [
+    input.participantName?.trim() || "Participant",
+    input.groupName?.trim() || "Group",
+    `INR ${input.amountInr}`,
+    input.transactionId?.trim() || "—",
+  ];
+
+  return sendWhatsAppTemplateMessage({
+    recipientPhone: input.participantPhone,
+    templateName: process.env.WHATSAPP_TEMPLATE_PAYMENT_PROCESSED?.trim() || DEFAULT_PAYMENT_PROCESSED_TEMPLATE,
+    parameters: paramNames.map((name, index) => ({ name, value: values[index] ?? "—" })),
   });
 }

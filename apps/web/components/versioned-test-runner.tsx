@@ -1,12 +1,27 @@
 "use client";
 
-import { formatElapsedTime, shuffleOptionIndexesWithSeed, shuffleWithSeed, type TestParticipantSession } from "@trapit/testing";
-import { ChevronLeft, ChevronRight } from "lucide-react";
+import {
+  formatElapsedTime,
+  isAnswerProvided,
+  shuffleOptionIndexesWithSeed,
+  shuffleOrderingIndexesWithSeed,
+  shuffleWithSeed,
+  type AnswerValue,
+  type TestParticipantSession,
+} from "@trapit/testing";
+import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { readJsonResponse } from "../lib/read-json-response";
 
-type Question = { id: string; imageDataUrl?: string | null; prompt: string; options: string[] };
+type Question = {
+  allowsMultiple?: boolean;
+  id: string;
+  imageDataUrl?: string | null;
+  options: string[];
+  prompt: string;
+  questionType?: "objective" | "ordering";
+};
 type LiveLeaderboardEntry = {
   rank: number;
   participantName: string;
@@ -50,7 +65,7 @@ export function VersionedTestRunner({ testId, identifier, authConfigured, initia
 }) {
   const [payload, setPayload] = useState<SessionPayload | null>(null);
   const [name, setName] = useState(initialParticipantName);
-  const [answers, setAnswers] = useState<Record<string, number | undefined>>({});
+  const [answers, setAnswers] = useState<Record<string, AnswerValue | undefined>>({});
   const [index, setIndex] = useState(0);
   const [now, setNow] = useState(Date.now);
   const [busy, setBusy] = useState(false);
@@ -69,10 +84,14 @@ export function VersionedTestRunner({ testId, identifier, authConfigured, initia
   const active = Boolean(test && payload.session && !payload.session.submittedAt && test.status === "live" && now >= Date.parse(test.startsAt) && now < endsAt);
   const orderedQuestions = test ? shuffleWithSeed(test.questions, `${testId}:${identifier}:questions`) : [];
   const question = orderedQuestions[index];
-  const optionIndexes = question ? shuffleOptionIndexesWithSeed(question.options, `${testId}:${identifier}:${question.id}`) : [];
+  const optionIndexes = question
+    ? question.questionType === "ordering"
+      ? shuffleOrderingIndexesWithSeed(question.options.length, `${testId}:${identifier}:${question.id}`)
+      : shuffleOptionIndexesWithSeed(question.options, `${testId}:${identifier}:${question.id}`)
+    : [];
   const isInstant = test?.assessmentKind === "instant";
   const isLastQuestion = orderedQuestions.length > 0 && index === orderedQuestions.length - 1;
-  const currentQuestionAnswered = Boolean(question && typeof answers[question.id] === "number");
+  const currentQuestionAnswered = Boolean(question && isAnswerProvided(answers[question.id]));
 
   function receive(next: SessionPayload) {
     setPayload(next);
@@ -188,17 +207,43 @@ export function VersionedTestRunner({ testId, identifier, authConfigured, initia
     }
   }
 
-  function selectAnswer(id: string, option: number) {
+  function setAnswer(id: string, value: AnswerValue | undefined) {
     if (!active || busy) return;
-    const next = { ...answersRef.current, [id]: option };
+    const next = { ...answersRef.current };
+    if (value === undefined) delete next[id];
+    else next[id] = value;
     answersRef.current = next;
     revision.current += 1;
     setAnswers(next);
     setSaveState("saving");
   }
 
+  function selectAnswer(id: string, option: number) {
+    setAnswer(id, option);
+  }
+
+  function toggleMultiAnswer(id: string, option: number) {
+    const current = answersRef.current[id];
+    const selected = Array.isArray(current) ? current : typeof current === "number" ? [current] : [];
+    const next = selected.includes(option) ? selected.filter((value) => value !== option) : [...selected, option].sort((left, right) => left - right);
+    setAnswer(id, next.length ? next : undefined);
+  }
+
+  function currentOrdering(questionId: string) {
+    const saved = answers[questionId];
+    return Array.isArray(saved) && saved.length === optionIndexes.length ? saved : optionIndexes;
+  }
+
+  function moveOrderedOption(questionId: string, position: number, direction: -1 | 1) {
+    const order = [...currentOrdering(questionId)];
+    const target = position + direction;
+    if (target < 0 || target >= order.length) return;
+    [order[position], order[target]] = [order[target], order[position]];
+    setAnswer(questionId, order);
+  }
+
   function handleNextQuestion() {
-    if (!question || typeof answers[question.id] !== "number") return;
+    if (!question || !isAnswerProvided(answers[question.id])) return;
     void flushAnswers();
     setIndex((current) => Math.min(orderedQuestions.length - 1, current + 1));
   }
@@ -292,10 +337,35 @@ export function VersionedTestRunner({ testId, identifier, authConfigured, initia
               <img alt={`Question ${index + 1} illustration`} className="question-illustration-image" src={question.imageDataUrl} />
             </div>
           ) : null}
+          {question.questionType === "ordering" ? (
+            <div className="answer-grid">
+              <p className="muted-text">Arrange the options in the correct order using the arrows, then confirm.</p>
+              {currentOrdering(question.id).map((optionIndex, position) => <div className="role-option ordering-option" key={optionIndex}>
+                <span className="ordering-position">{position + 1}.</span>
+                <span className="ordering-text">{question.options[optionIndex]}</span>
+                <span className="ordering-controls">
+                  <button className="button-secondary icon-button" type="button" aria-label="Move up" disabled={busy || !active || position === 0} onClick={() => moveOrderedOption(question.id, position, -1)}><ArrowUp aria-hidden="true" /></button>
+                  <button className="button-secondary icon-button" type="button" aria-label="Move down" disabled={busy || !active || position === optionIndexes.length - 1} onClick={() => moveOrderedOption(question.id, position, 1)}><ArrowDown aria-hidden="true" /></button>
+                </span>
+              </div>)}
+              <button className={currentQuestionAnswered ? "button" : "button-secondary"} type="button" disabled={busy || !active} onClick={() => setAnswer(question.id, currentOrdering(question.id))}>
+                {currentQuestionAnswered ? "Order confirmed" : "Confirm this order"}
+              </button>
+            </div>
+          ) : question.allowsMultiple ? (
+            <div className="answer-grid">
+              <p className="muted-text">Select all correct answers.</p>
+              {optionIndexes.map((optionIndex) => <label className="role-option" key={optionIndex}>
+                <input type="checkbox" name={question.id} checked={Array.isArray(answers[question.id]) && (answers[question.id] as number[]).includes(optionIndex)} disabled={busy} onChange={() => toggleMultiAnswer(question.id, optionIndex)} />
+                {question.options[optionIndex]}
+              </label>)}
+            </div>
+          ) : (
           <div className="answer-grid">{optionIndexes.map((optionIndex) => <label className="role-option" key={optionIndex}>
             <input type="radio" name={question.id} checked={answers[question.id] === optionIndex} disabled={busy} onChange={() => selectAnswer(question.id, optionIndex)} />
             {question.options[optionIndex]}
           </label>)}</div>
+          )}
           <div className="inline-actions">
             {!isInstant ? (
               <button className="button-secondary icon-button" type="button" aria-label="Previous question" disabled={index === 0} onClick={() => setIndex((current) => current - 1)}><ChevronLeft aria-hidden="true" /></button>

@@ -116,6 +116,14 @@ export async function GET(request: Request) {
   }
 
   const url = new URL(request.url);
+  if (url.searchParams.has("mine")) {
+    // The signed-in user's own bookings with other businesses (never their own business).
+    const viewerIdentifier = actor.identifier;
+    const mine = (await listApportionAppointmentsForActor(viewerIdentifier)).filter((appointment) =>
+      participantIdentifiersMatch(appointment.requesterIdentifier, viewerIdentifier)
+      && !participantIdentifiersMatch(appointment.ownerIdentifier, viewerIdentifier));
+    return NextResponse.json({ appointments: mine });
+  }
   if (url.searchParams.has("businessSearch")) {
     return NextResponse.json({ businesses: await listWorkspaceAppointmentBusinesses(url.searchParams.get("businessSearch") ?? "") });
   }

@@ -13,9 +13,21 @@ type CreatorParticipantResponse = {
   participantName: string;
   rank: number;
   selectedOptionByQuestionId: Record<string, number | null>;
+  selectedOptionsByQuestionId?: Record<string, number[] | null>;
+};
+
+type AnswerKeyChangeEntry = {
+  changedAt: string;
+  changedByLabel: string;
+  id: string;
+  newKey: string;
+  previousKey: string;
+  questionId: string;
+  questionPrompt: string;
 };
 
 type TestResultsPayload = {
+  answerKeyChanges?: AnswerKeyChangeEntry[];
   assessmentKind?: "standard" | "instant";
   branding: WorkspaceBranding | null;
   correctMarks?: number;
@@ -51,13 +63,16 @@ type TestResultsPayload = {
   poolName: string;
   questions: Array<{
     correctOptionIndex: number;
+    correctOptionIndexes?: number[];
     imageDataUrl?: string | null;
     marks?: number | null;
     optionSelectionCounts: number[];
     options: string[];
     prompt: string;
     questionId: string;
+    questionType?: "objective" | "ordering";
     selectedOptionIndex: number | null;
+    selectedOptionIndexes?: number[] | null;
   }>;
   summary: {
     creatorName: string;
@@ -238,6 +253,13 @@ export function TestResultsContent({
                       ? correctMarks
                       : -1)
                 : null;
+            const correctIndexes = question.correctOptionIndexes ?? [question.correctOptionIndex];
+            const selectedIndexes: number[] | null = selectedCreatorParticipant
+              ? (selectedCreatorParticipant.selectedOptionsByQuestionId?.[question.questionId]
+                  ?? (effectiveSelectedOptionIndex === null ? null : [effectiveSelectedOptionIndex]))
+              : payload.hasParticipantScope
+                ? (question.selectedOptionIndexes ?? (question.selectedOptionIndex === null ? null : [question.selectedOptionIndex]))
+                : null;
             const isQuestionReported = reportedSet.has(question.questionId);
 
             return (
@@ -305,9 +327,37 @@ export function TestResultsContent({
                 </div>
               ) : null}
               <div className="test-results-options">
-                {question.options.map((option, optionIndex) => {
-                  const isCorrect = optionIndex === question.correctOptionIndex;
-                  const isSelected = canInspectParticipantResponses && optionIndex === effectiveSelectedOptionIndex;
+                {question.questionType === "ordering" ? (
+                  <>
+                    <p className="muted-text">Correct order</p>
+                    {question.options.map((option, optionIndex) => (
+                      <div className="test-results-option is-correct" key={`${question.questionId}-order-${optionIndex}`}>
+                        <span>{optionIndex + 1}. {option}</span>
+                      </div>
+                    ))}
+                    {canInspectParticipantResponses && selectedIndexes ? (
+                      <>
+                        <p className="muted-text">Your order</p>
+                        {selectedIndexes.map((selectedOptionIndex, position) => {
+                          const isInPlace = selectedOptionIndex === position;
+
+                          return (
+                            <div className={`test-results-option${isInPlace ? " is-correct" : " is-incorrect"}`} key={`${question.questionId}-selected-${position}`}>
+                              <span>{position + 1}. {question.options[selectedOptionIndex]}</span>
+                              <span className="test-results-option-meta">
+                                {isInPlace
+                                  ? <Check aria-label="In the correct position" className="answer-status-icon is-correct" />
+                                  : <X aria-label="Not in the correct position" className="answer-status-icon is-incorrect" />}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </>
+                    ) : null}
+                  </>
+                ) : question.options.map((option, optionIndex) => {
+                  const isCorrect = correctIndexes.includes(optionIndex);
+                  const isSelected = canInspectParticipantResponses && Boolean(selectedIndexes?.includes(optionIndex));
 
                   return (
                     <div className={`test-results-option${isCorrect ? " is-correct" : ""}${isSelected && !isCorrect ? " is-incorrect" : ""}`} key={`${question.questionId}-${optionIndex}`}>
@@ -378,6 +428,29 @@ export function TestResultsContent({
           ) : <p className="muted-text">No participants appeared.</p>}
         </aside>
       </div>
+
+      {payload.answerKeyChanges?.length ? (
+        <section className="workspace-card test-results-change-history">
+          <h2>Answer key change history</h2>
+          <p className="muted-text">Marks and rankings above reflect the latest answer keys.</p>
+          <div className="leaderboard-table-wrap">
+            <table className="leaderboard-table">
+              <thead><tr><th>When</th><th>Question</th><th>Previous answer</th><th>Updated answer</th><th>Changed by</th></tr></thead>
+              <tbody>
+                {payload.answerKeyChanges.slice().reverse().map((change) => (
+                  <tr key={change.id}>
+                    <td>{formatShortDateTime(change.changedAt)}</td>
+                    <td>{change.questionPrompt}</td>
+                    <td>{change.previousKey}</td>
+                    <td>{change.newKey}</td>
+                    <td>{change.changedByLabel}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      ) : null}
 
       <p className="apportion-identity-mark">www.TRAPit.in</p>
     </div>

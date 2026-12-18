@@ -21,6 +21,8 @@ export type AssessmentLogRow = {
   creatorName?: string;
   creatorIdentifier?: string;
   participation?: ReactNode;
+  // Makes the whole row open an editor (for example, rescheduling an upcoming test).
+  onSelect?: () => void;
 };
 
 type AssessmentLogTableProps = {
@@ -81,7 +83,22 @@ export function AssessmentLogTable({ emptyMessage = "No tests or games match thi
         </thead>
         <tbody>
           {visibleRows.map((row, index) => (
-            <tr key={row.id}>
+            <tr
+              className={row.onSelect ? "assessment-log-row-clickable" : undefined}
+              key={row.id}
+              role={row.onSelect ? "button" : undefined}
+              tabIndex={row.onSelect ? 0 : undefined}
+              onClick={row.onSelect ? (event) => {
+                if ((event.target as HTMLElement).closest("a,button")) return;
+                row.onSelect?.();
+              } : undefined}
+              onKeyDown={row.onSelect ? (event) => {
+                if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) {
+                  event.preventDefault();
+                  row.onSelect?.();
+                }
+              } : undefined}
+            >
               <td>{currentPage * 6 + index + 1}</td>
               <td><strong>{row.testType ? `${row.testType} ${row.test}` : row.test}</strong><span className="assessment-log-detail">{row.groups}</span><span className="assessment-log-detail muted-text">{row.questionPool}</span></td>
               <td><span>{row.scheduled}</span><span className="assessment-log-detail">{row.time}</span>{row.creatorName ? <span className="assessment-log-detail">{row.creatorName}</span> : null}{row.creatorIdentifier ? <span className="assessment-log-detail muted-text">{row.creatorIdentifier}</span> : null}</td>

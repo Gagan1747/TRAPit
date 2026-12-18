@@ -3,6 +3,7 @@ import { type WorkspaceBranding } from "@trapit/testing";
 
 import { getWorkspaceActor } from "../../../../lib/workspace-actor";
 import { assertCanScheduleSelfTest, assertCanScheduleTest } from "../../../../lib/user-category-limits";
+import { getUsagePeriod } from "../../../../lib/user-category-store";
 import { createScheduledTestsBatch, listScheduledTests, updateScheduledTest } from "../../../../lib/testing-store";
 
 type TestRepeatMode = "none" | "weekly" | "biweekly" | "four-weekly" | "daily" | "monthly";
@@ -70,11 +71,10 @@ function isSelfTestForActor(
   return participantIds.length === 1 && normalizeIdentifier(participantIds[0]) === normalizeIdentifier(actorIdentifier);
 }
 
-function isCurrentMonth(value: string) {
-  const date = new Date(value);
-  const now = new Date();
+function isInPeriod(value: string, periodStartsAt: string, periodEndsAt: string) {
+  const time = new Date(value).getTime();
 
-  return date.getFullYear() === now.getFullYear() && date.getMonth() === now.getMonth();
+  return time >= new Date(periodStartsAt).getTime() && time < new Date(periodEndsAt).getTime();
 }
 
 export async function GET() {
@@ -145,7 +145,8 @@ export async function POST(request: Request) {
 
     if (actor.role === "user") {
       const scheduledTests = await listScheduledTests(actor.sub);
-      const thisMonthTests = scheduledTests.filter((test) => isCurrentMonth(test.createdAt));
+      const period = await getUsagePeriod({ identifier: actor.identifier, sub: actor.sub });
+      const thisMonthTests = scheduledTests.filter((test) => isInPeriod(test.createdAt, period.startsAt, period.endsAt));
       const isSelfTest = isSelfTestForActor(actor.identifier, body.participantGroupIds ?? [], body.participantIds ?? []);
 
       if (isSelfTest) {
@@ -155,7 +156,7 @@ export async function POST(request: Request) {
       } else {
         const scheduledTestCount = thisMonthTests.filter((test) => !isSelfTestForActor(actor.identifier, test.participantGroupIds, test.participantIds)).length;
 
-        startsAtValues.forEach((_, index) => assertCanScheduleTest(actor.userCategory, scheduledTestCount + index));
+        startsAtValues.forEach((_, index) => assertCanScheduleTest(actor.userCategory, scheduledTestCount + index, period.startsAt));
       }
     }
 
@@ -222,9 +223,10 @@ export async function PATCH(request: Request) {
 
     if (actor.role === "user") {
       const scheduledTests = await listScheduledTests(actor.sub);
+      const period = await getUsagePeriod({ identifier: actor.identifier, sub: actor.sub });
       const thisMonthTests = scheduledTests
         .filter((test) => test.id !== body.testId)
-        .filter((test) => isCurrentMonth(test.createdAt));
+        .filter((test) => isInPeriod(test.createdAt, period.startsAt, period.endsAt));
       const isSelfTest = isSelfTestForActor(actor.identifier, body.participantGroupIds ?? [], body.participantIds ?? []);
 
       if (isSelfTest) {
@@ -236,6 +238,7 @@ export async function PATCH(request: Request) {
         assertCanScheduleTest(
           actor.userCategory,
           thisMonthTests.filter((test) => !isSelfTestForActor(actor.identifier, test.participantGroupIds, test.participantIds)).length,
+          period.startsAt,
         );
       }
     }

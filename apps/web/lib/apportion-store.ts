@@ -7,7 +7,37 @@ import path from "node:path";
 import { getApportionBusinessContext, getApportionBusinessContexts, resolveApportionProviderContact, type ApportionBusinessContext } from "./apportion-directory";
 import { getApportionLifecycleBoundaries, getApportionSlotExpiry, resolveAppointmentLocationSchedule, validateAppointmentLocationSlot } from "./appointment-locations";
 import { getWhatsAppNotificationPreference } from "./notification-store";
-import { sendAppointmentBookedWhatsAppNotification, sendAppointmentInvitationWhatsAppNotification } from "./whatsapp";
+import {
+  sendAppointmentBookedWhatsAppNotification,
+  sendAppointmentCancelledByOwnerWhatsAppNotification,
+  sendAppointmentCancelledByUserWhatsAppNotification,
+  sendAppointmentInvitationWhatsAppNotification,
+} from "./whatsapp";
+
+// Cancellation messages carry the reason; a failure to deliver must never undo the cancellation.
+async function notifyAppointmentCancelled(appointment: ApportionAppointment, cancelledByRequester: boolean, reason: string) {
+  const isSelfAppointment = participantIdentifiersMatch(appointment.requesterIdentifier, appointment.ownerIdentifier)
+    || Boolean(
+      appointment.assignedStaffIdentifier
+      && participantIdentifiersMatch(appointment.requesterIdentifier, appointment.assignedStaffIdentifier),
+    );
+
+  if (isSelfAppointment) {
+    return;
+  }
+
+  try {
+    const details = { ...appointment, reason };
+
+    if (cancelledByRequester) {
+      await sendAppointmentCancelledByUserWhatsAppNotification(details);
+    } else if (await getWhatsAppNotificationPreference({ identifier: appointment.requesterIdentifier })) {
+      await sendAppointmentCancelledByOwnerWhatsAppNotification(details);
+    }
+  } catch (error) {
+    console.warn("Unable to send the appointment cancellation WhatsApp message.", error);
+  }
+}
 
 const DEFAULT_PRODUCTION_DATA_DIR = ["", "var", "lib", "trapit"].join(path.sep);
 const IST_OFFSET_MINUTES = 5 * 60 + 30;
@@ -1235,12 +1265,46 @@ export async function listApportionInvitationsForActor(identifier: string) {
   });
 }
 
+// One row per invitation sent to a number that has not signed up yet; sign-up renames the requester and the row drops out.
+export async function listUnregisteredInvitedNumbers() {
+  const state = await withAppointmentLock(() => readState(false));
+  const contacts = new Map<string, Awaited<ReturnType<typeof resolveApportionProviderContact>>>();
+  const rows = [];
+
+  for (const invitation of state.invitations) {
+    const requesterName = invitation.requesterName?.trim() ?? "";
+    const isUnregistered = !requesterName
+      || requesterName.toLowerCase() === "unregistered"
+      || participantIdentifiersMatch(requesterName, invitation.requesterIdentifier);
+
+    if (!isUnregistered || (invitation.status !== "pending" && invitation.status !== "accepted")) {
+      continue;
+    }
+
+    if (!contacts.has(invitation.ownerIdentifier)) {
+      contacts.set(invitation.ownerIdentifier, await resolveApportionProviderContact(invitation.ownerIdentifier));
+    }
+
+    rows.push({
+      id: invitation.id,
+      invitedAt: invitation.createdAt,
+      invitedByIdentifier: invitation.ownerIdentifier,
+      invitedByName: contacts.get(invitation.ownerIdentifier)?.name?.trim() || null,
+      phoneNumber: invitation.requesterIdentifier,
+    });
+  }
+
+  return rows.sort((first, second) => second.invitedAt.localeCompare(first.invitedAt));
+}
+
 export async function createApportionInvitation(input: {
   actorIdentifier: string; ownerIdentifier: string; serviceId: string; locationId: string;
   requesterIdentifier: string; requesterName: string; requesterPhone?: string | null; notes?: string | null;
   occurrences: Array<{ serviceDateKey: string; startsAt: string }>;
   recurrence?: ApportionRecurrence | null;
   recurrenceStartDateKey?: string;
+  // Books the appointments immediately; the invitee can still decline and the owner can cancel.
+  autoAccept?: boolean;
 }) {
   return withAppointmentLock(async () => {
     const state = await readState();
@@ -1320,8 +1384,14 @@ export async function createApportionInvitation(input: {
       locationAddress: booking.location.address, locationLink: booking.location.locationLink?.trim() || null, notes: input.notes?.trim() || null, createdAt: timestamp, statusUpdatedAt: timestamp,
       expiresAt: occurrences[0].slotEndsAt, occurrences, appointmentIds: [], notifications: [], bookedSettings: { ...booking.settings },
     };
-    addInvitationNotifications(invitation, "Appointment invitation", `${invitation.serviceName} at ${invitation.locationName}: ${occurrences.length} appointment(s) awaiting acceptance.`, timestamp);
     state.invitations.push(invitation);
+    if (input.autoAccept) {
+      await acceptInvitationIntoState(state, invitation, input.actorIdentifier, timestamp);
+      invitation.status = "accepted";
+      addInvitationNotifications(invitation, "Appointment invitation accepted", `${invitation.serviceName} at ${invitation.locationName}: ${occurrences.length} appointment(s) booked and accepted.`, timestamp);
+    } else {
+      addInvitationNotifications(invitation, "Appointment invitation", `${invitation.serviceName} at ${invitation.locationName}: ${occurrences.length} appointment(s) awaiting acceptance.`, timestamp);
+    }
     await writeState(state);
     return { invitation, projected: invitationProjection(invitation, input.actorIdentifier) };
   }).then(async ({ invitation, projected }) => {
@@ -1335,6 +1405,45 @@ export async function createApportionInvitation(input: {
   });
 }
 
+async function acceptInvitationIntoState(state: ApportionState, invitation: ApportionInvitation, actorIdentifier: string, timestamp: string) {
+  const ownerContext = await getApportionBusinessContext(invitation.ownerIdentifier);
+  if (!ownerContext) throw new ApportionInvitationError("Appointment business is unavailable.");
+  const staged: ApportionState = { ...state, appointments: [...state.appointments] };
+  const appointments: ApportionAppointment[] = [];
+  for (const occurrence of invitation.occurrences) {
+    const validated = await validateInvitationOccurrence(invitation.ownerIdentifier, invitation.locationId, invitation.serviceId, occurrence, true, invitation.bookedSettings, ownerContext);
+    if (staged.appointments.some((entry) => appointmentsShareServiceDay(entry, { ...occurrence, ...invitation })
+      && matchApportionIdentity(entry.requesterIdentifier, invitation.requesterIdentifier) && entry.currentStatus !== "cancelled" && entry.currentStatus !== "rejected")) {
+      throw new ApportionInvitationError("The requester already has an appointment for this service day.");
+    }
+    const startsAt = validated.booking.settings.justAddToList ? estimateInvitationQueueStart(staged, invitation, occurrence, validated) : occurrence.startsAt;
+    const appointment = await buildApportionAppointment(staged, { ...invitation, ...occurrence, startsAt }, true, validated.booking);
+    appointment.sourceInvitationId = invitation.id;
+    appointment.notifications = [];
+    staged.appointments.push(appointment);
+    appointments.push(appointment);
+  }
+  for (const appointment of appointments) {
+    const { controllerIdentifier } = appointmentAccessFromContext(appointment, actorIdentifier, ownerContext);
+    addAppointmentNotifications(appointment, "Appointment booked", `${appointment.serviceName} at ${appointment.locationName} on ${appointment.serviceDateKey}: invitation accepted.`, timestamp, controllerIdentifier);
+  }
+  state.appointments = normalizeAppointments(staged.appointments);
+  invitation.appointmentIds = appointments.map((appointment) => appointment.id);
+}
+
+function cancelInvitationAppointments(state: ApportionState, invitation: ApportionInvitation, actorIdentifier: string, reason: string, timestamp: string) {
+  for (const appointment of state.appointments) {
+    if (!invitation.appointmentIds.includes(appointment.id) || !isActiveStatus(appointment.currentStatus)) continue;
+    appointment.canceledAt = timestamp;
+    appointment.canceledByIdentifier = actorIdentifier;
+    appointment.currentStatus = "cancelled";
+    appointment.statusUpdatedAt = timestamp;
+    appointment.presentInPersonAt = null;
+    appointment.history.push(createHistoryEntry({ action: "cancelled", actorIdentifier, at: timestamp, toStartsAt: appointment.startsAt, note: reason }));
+    appointment.messages.push({ id: createEntityId("message"), authorIdentifier: actorIdentifier, createdAt: timestamp, body: `Cancellation reason: ${reason}` });
+  }
+}
+
 export async function respondToApportionInvitation(input: { actorIdentifier: string; actorDisplayName?: string | null; invitationId: string; action: "accept" | "decline" | "cancel"; reason?: string }) {
   return withAppointmentLock(async () => {
     if (!["accept", "decline", "cancel"].includes(input.action)) throw new ApportionInvitationError("Choose a valid invitation action.");
@@ -1343,10 +1452,17 @@ export async function respondToApportionInvitation(input: { actorIdentifier: str
     if (!invitation) throw new ApportionInvitationError("Invitation not found.");
     const authorized = matchApportionIdentity(input.actorIdentifier, input.action === "cancel" ? invitation.ownerIdentifier : invitation.requesterIdentifier);
     if (!authorized) throw new ApportionInvitationError(input.action === "cancel" ? "Only the owner can cancel this invitation." : "Only the target requester can respond to this invitation.", 403);
-    const reason = input.action === "cancel" ? cancellationReason(input.reason) : null;
+    const wasAccepted = invitation.status === "accepted";
+    const reason = input.action === "cancel"
+      ? cancellationReason(input.reason)
+      : input.action === "decline" && wasAccepted
+        ? (input.reason?.trim() ? cancellationReason(input.reason) : "Declined by the invitee")
+        : null;
     const nextStatus = input.action === "accept" ? "accepted" : input.action === "decline" ? "declined" : "cancelled";
     if (invitation.status === nextStatus) return { invitation: invitationProjection(invitation, input.actorIdentifier), appointmentIds: [...invitation.appointmentIds] };
-    if (invitation.status !== "pending") throw new ApportionInvitationError("This invitation is no longer pending.");
+    if (input.action === "accept" ? invitation.status !== "pending" : invitation.status !== "pending" && !wasAccepted) {
+      throw new ApportionInvitationError(input.action === "accept" ? "This invitation is no longer pending." : "This invitation can no longer be changed.");
+    }
     const timestamp = new Date().toISOString();
     if (
       input.actorDisplayName?.trim()
@@ -1355,40 +1471,24 @@ export async function respondToApportionInvitation(input: { actorIdentifier: str
     ) {
       invitation.requesterName = input.actorDisplayName.trim();
     }
-    const staged: ApportionState = { ...state, appointments: [...state.appointments] };
-    const appointments: ApportionAppointment[] = [];
     if (input.action === "accept") {
-      const ownerContext = await getApportionBusinessContext(invitation.ownerIdentifier);
-      if (!ownerContext) throw new ApportionInvitationError("Appointment business is unavailable.");
-      for (const occurrence of invitation.occurrences) {
-        const validated = await validateInvitationOccurrence(invitation.ownerIdentifier, invitation.locationId, invitation.serviceId, occurrence, true, invitation.bookedSettings, ownerContext);
-        if (staged.appointments.some((entry) => appointmentsShareServiceDay(entry, { ...occurrence, ...invitation })
-          && matchApportionIdentity(entry.requesterIdentifier, invitation.requesterIdentifier) && entry.currentStatus !== "cancelled" && entry.currentStatus !== "rejected")) {
-          throw new ApportionInvitationError("The requester already has an appointment for this service day.");
-        }
-        const startsAt = validated.booking.settings.justAddToList ? estimateInvitationQueueStart(staged, invitation, occurrence, validated) : occurrence.startsAt;
-        const appointment = await buildApportionAppointment(staged, { ...invitation, ...occurrence, startsAt }, true, validated.booking);
-        appointment.sourceInvitationId = invitation.id;
-        appointment.notifications = [];
-        staged.appointments.push(appointment);
-        appointments.push(appointment);
-      }
-      for (const appointment of appointments) {
-        const { controllerIdentifier } = appointmentAccessFromContext(appointment, input.actorIdentifier, ownerContext);
-        addAppointmentNotifications(appointment, "Appointment booked", `${appointment.serviceName} at ${appointment.locationName} on ${appointment.serviceDateKey}: invitation accepted.`, timestamp, controllerIdentifier);
-      }
+      await acceptInvitationIntoState(state, invitation, input.actorIdentifier, timestamp);
+    } else if (wasAccepted && reason) {
+      cancelInvitationAppointments(state, invitation, input.actorIdentifier.trim(), reason, timestamp);
     }
-    state.appointments = normalizeAppointments(staged.appointments);
-    invitation.appointmentIds = appointments.map((appointment) => appointment.id);
     invitation.status = nextStatus;
     invitation.statusUpdatedAt = timestamp;
     if (reason) {
       invitation.canceledByIdentifier = input.actorIdentifier.trim();
       invitation.messages ??= [];
-      invitation.messages.push({ id: createEntityId("message"), authorIdentifier: input.actorIdentifier.trim(), createdAt: timestamp, body: `Cancellation reason: ${reason}` });
+      invitation.messages.push({ id: createEntityId("message"), authorIdentifier: input.actorIdentifier.trim(), createdAt: timestamp, body: `${input.action === "cancel" ? "Cancellation" : "Decline"} reason: ${reason}` });
     }
     addInvitationNotifications(invitation, `Appointment invitation ${nextStatus}`, `${invitation.serviceName} at ${invitation.locationName}: invitation ${nextStatus}.`, timestamp);
     await writeState(state);
+    if (wasAccepted && reason) {
+      const firstCancelled = state.appointments.find((entry) => invitation.appointmentIds.includes(entry.id) && entry.currentStatus === "cancelled");
+      if (firstCancelled) void notifyAppointmentCancelled(firstCancelled, input.action === "decline", reason);
+    }
     return { invitation: invitationProjection(invitation, input.actorIdentifier), appointmentIds: [...invitation.appointmentIds] };
   });
 }
@@ -1651,6 +1751,10 @@ export async function updateApportionAppointment(input: {
   reindexOwnerDayQueue(state, appointment.ownerIdentifier, appointment.locationId, appointment.serviceDateKey, appointment.serviceId || "consultation");
   state.appointments = normalizeAppointments(state.appointments);
   await writeState(state);
+
+  if (input.action === "cancel") {
+    void notifyAppointmentCancelled(appointment, isRequester && !canManage, input.reason?.trim() || "Cancelled");
+  }
 
   return {
     appointment,

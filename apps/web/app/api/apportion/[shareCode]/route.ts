@@ -857,6 +857,7 @@ export async function POST(
         requesterPhone: target.identifier,
         notes: body.notes,
         occurrences,
+        autoAccept: true,
         ...(body.recurrence ? { recurrence: body.recurrence, recurrenceStartDateKey: slotDateKey } : {}),
       });
       publishWorkspaceEvent("apportion");

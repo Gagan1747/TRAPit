@@ -103,8 +103,10 @@ type ParticipantBody =
       groupId?: string;
       mode?: "toggle-group-payment-tracking";
       monthlyPaymentAmountInr?: number | null;
+      paymentCommitment?: string | null;
     }
   | {
+      commitmentAccepted?: boolean;
       groupId?: string;
       membershipId?: string;
       mode?: "create-group-payment-order";
@@ -200,7 +202,27 @@ async function buildParticipantsPayload(actorIdentifier: string | null, particip
 }
 
 let lastDirectorySyncMs = 0;
+let directorySyncInFlight: Promise<void> | null = null;
 const DIRECTORY_SYNC_TTL_MS = 120_000;
+const DIRECTORY_SYNC_FAILURE_BACKOFF_MS = 300_000;
+
+// The Cognito directory listing is slow, so it runs off the request path; the next request sees the synced participants.
+function refreshDirectoryInBackground() {
+  if (!isWebAuthConfigured() || directorySyncInFlight || Date.now() - lastDirectorySyncMs <= DIRECTORY_SYNC_TTL_MS) {
+    return;
+  }
+
+  directorySyncInFlight = (async () => {
+    try {
+      await syncParticipants(await listRegisteredDirectoryUsers());
+      lastDirectorySyncMs = Date.now();
+    } catch {
+      lastDirectorySyncMs = Date.now() + DIRECTORY_SYNC_FAILURE_BACKOFF_MS - DIRECTORY_SYNC_TTL_MS;
+    } finally {
+      directorySyncInFlight = null;
+    }
+  })();
+}
 
 export async function GET() {
   const actor = await getWorkspaceActor();
@@ -209,19 +231,9 @@ export async function GET() {
     return NextResponse.json({ error: "Signed-in access is required." }, { status: 403 });
   }
 
-  let syncedParticipants: Awaited<ReturnType<typeof listParticipants>> | undefined;
+  refreshDirectoryInBackground();
 
-  if (isWebAuthConfigured() && Date.now() - lastDirectorySyncMs > DIRECTORY_SYNC_TTL_MS) {
-    try {
-      const directoryUsers = await listRegisteredDirectoryUsers();
-      syncedParticipants = await syncParticipants(directoryUsers);
-      lastDirectorySyncMs = Date.now();
-    } catch {
-      syncedParticipants = undefined;
-    }
-  }
-
-  return NextResponse.json(await buildParticipantsPayload(actor.identifier, syncedParticipants));
+  return NextResponse.json(await buildParticipantsPayload(actor.identifier));
 }
 
 export async function POST(request: Request) {
@@ -510,6 +522,7 @@ export async function POST(request: Request) {
         linkedPayoutAccountId,
         monthlyPaymentAmountInr: body.monthlyPaymentAmountInr,
         ownerIdentifier: actor.identifier,
+        paymentCommitment: body.paymentCommitment,
       });
 
       return NextResponse.json(await buildParticipantsPayload(actor.identifier));
@@ -532,6 +545,10 @@ export async function POST(request: Request) {
       const group = allGroups.find((entry) => entry.id === groupId);
       if (!group || !group.paymentTrackingEnabled || !group.monthlyPaymentAmountInr || group.monthlyPaymentAmountInr <= 0) {
         return NextResponse.json({ error: "This group does not have monthly payments enabled." }, { status: 400 });
+      }
+
+      if (body.commitmentAccepted !== true) {
+        return NextResponse.json({ error: "Read the group creator's note and tick the box before paying." }, { status: 400 });
       }
 
       const creatorPayoutAccount = group.ownerIdentifier
@@ -757,6 +774,7 @@ export async function POST(request: Request) {
         amountInr,
         autopayMonths: 6,
         autopaySubscriptionId: body.razorpaySubscriptionId ?? null,
+        commitmentText: group.paymentCommitment?.trim() || null,
         groupId: group.id,
         memberIdentifier: actor.identifier,
         membershipId: body.membershipId,

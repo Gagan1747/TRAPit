@@ -1,6 +1,9 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
+
+import { resolveGroupLinkDestination } from "../lib/link-destination";
 
 type InvitePayload = {
   actor: {
@@ -34,6 +37,7 @@ async function readJson<T>(response: Response): Promise<T> {
 }
 
 export function PublicGroupInviteWorkspace({ shareCode }: { shareCode: string }) {
+  const router = useRouter();
   const [feedback, setFeedback] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isJoining, setIsJoining] = useState(false);
@@ -78,19 +82,12 @@ export function PublicGroupInviteWorkspace({ shareCode }: { shareCode: string })
   }, [shareCode]);
 
   useEffect(() => {
-    if (
-      !payload
-      || !payload.actor.isRegistered
-      || payload.access.isGroupMember
-      || payload.access.requestStatus === "pending"
-      || payload.group.inviteJoinMode !== "automatic"
-      || isJoining
-    ) {
+    if (!payload?.actor.isRegistered) {
       return;
     }
 
-    void handleJoin(true);
-  }, [isJoining, payload]);
+    router.replace(resolveGroupLinkDestination({ code: shareCode, isGroupMember: payload.access.isGroupMember }));
+  }, [payload, router, shareCode]);
 
   async function handleJoin(automatic = false) {
     setIsJoining(true);

@@ -1,9 +1,15 @@
 "use client";
 
 import { type ScheduledPoll } from "@trapit/testing";
+import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 
 import { formatShortDateTime } from "../lib/date-format";
+import { resolvePollLinkDestination } from "../lib/link-destination";
+
+function shareCodeFromPath(path: string) {
+  return decodeURIComponent(path.split("/").pop() ?? "");
+}
 
 type PublicPollResponse = {
   access?: {
@@ -95,6 +101,7 @@ type UserPollWorkspaceProps = {
 };
 
 function PollWorkspace({ accessRequestPath, invitePath = "/poll", loadPath, storageKey, submitPath }: PollWorkspaceProps) {
+  const router = useRouter();
   const [answers, setAnswers] = useState<Record<string, number | undefined>>({});
   const [currentQuestionIndex, setCurrentQuestionIndex] = useState(0);
   const [isDetailsExpanded, setIsDetailsExpanded] = useState(false);
@@ -204,19 +211,20 @@ function PollWorkspace({ accessRequestPath, invitePath = "/poll", loadPath, stor
 
   useEffect(() => {
     if (
-      !payload?.access?.group
+      !accessRequestPath
+      || !payload?.access?.group
       || !payload.actor.isRegistered
-      || payload.access.canRespond
-      || payload.access.requestStatus === "pending"
-      || payload.access.group.inviteJoinMode !== "automatic"
-      || !accessRequestPath
-      || isSubmitting
     ) {
       return;
     }
 
-    void requestPollAccess(true);
-  }, [accessRequestPath, isSubmitting, payload]);
+    router.replace(resolvePollLinkDestination({
+      code: shareCodeFromPath(accessRequestPath),
+      isGroupMember: Boolean(payload.access.canRespond || payload.access.isGroupMember),
+      pollId: payload.poll.id,
+      status: payload.poll.status,
+    }));
+  }, [accessRequestPath, payload, router]);
 
   async function requestPollAccess(automatic = false) {
     if (!accessRequestPath) {
@@ -250,7 +258,7 @@ function PollWorkspace({ accessRequestPath, invitePath = "/poll", loadPath, stor
       return;
     }
 
-    if (payload.actor.isRegistered && !participantName.trim()) {
+    if ((payload.actor.isRegistered || payload.poll.participantType === "open") && !participantName.trim()) {
       setFeedback("Enter your name before responding to the poll.");
       return;
     }
@@ -273,7 +281,7 @@ function PollWorkspace({ accessRequestPath, invitePath = "/poll", loadPath, stor
             answers,
             completedAt: new Date().toISOString(),
             guestId,
-            participantName: payload.actor.isRegistered ? participantName : undefined,
+            participantName: participantName.trim() || undefined,
             startedAt,
           }),
           headers: {
@@ -327,6 +335,11 @@ function PollWorkspace({ accessRequestPath, invitePath = "/poll", loadPath, stor
 
         {payload ? (
           <div className="form-stack">
+            {!accessRequestPath ? (
+              <div className="inline-actions">
+                <a className="button-secondary" href="/user?tab=poll">Back to Poll tab</a>
+              </div>
+            ) : null}
             {payload.poll.branding?.imageDataUrl || payload.poll.branding?.instituteName ? (
               <div className="assessment-branding">
                 {payload.poll.branding.imageDataUrl ? (
@@ -361,7 +374,7 @@ function PollWorkspace({ accessRequestPath, invitePath = "/poll", loadPath, stor
               </div>
             ) : payload.poll.status === "live" && !payload.hasSubmitted && !requiresGroupAccess ? (
               <div className="form-stack">
-                {payload.actor.isRegistered ? (
+                {payload.actor.isRegistered || payload.poll.participantType === "open" ? (
                   <div className="field">
                     <label htmlFor="public-poll-name">Your name</label>
                     <input

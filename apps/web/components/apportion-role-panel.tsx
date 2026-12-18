@@ -717,12 +717,6 @@ export function ApportionRolePanel({ canCreateBusiness: fallbackCanCreateBusines
       const blockedWeeklyIntervals = getOtherProviderWeeklyIntervals(panel, membership, actorIdentifier);
       return <LinkedHours key={`${membership.ownerIdentifier}:${membership.locationId}`} membership={membership} master={master} blockedWeeklyIntervals={blockedWeeklyIntervals} address={master?.address || membership.locationId} busy={busy} save={save} />;
     })}
-    {providerWorkingWeekdays.size ? (
-      <fieldset disabled={busy} className="workspace-card-stack">
-        <legend>Mark Leaves</legend>
-        <ProviderLeaveCalendar busy={busy} closedDateKeys={panel.providerClosedDateKeys ?? []} save={save} workingWeekdays={providerWorkingWeekdays} />
-      </fieldset>
-    ) : null}
     <h3>Staff and Service Matrix</h3>
     {assignedBusinesses.map((business) => <BusinessRoles key={business.business.ownerIdentifier} business={business} busy={busy} save={save} />)}
     {canCreateBusiness && !ownerDelegated ? personalBusinessConfiguration : null}

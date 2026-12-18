@@ -1123,7 +1123,11 @@ export function QuestionBankProvider({ children }: { children: React.ReactNode }
           options: question.options,
           prompt: question.prompt,
           questionId: question.id,
-          selectedOptionIndex: attempt?.answers[question.id],
+          // The mobile app only renders single-answer questions for now.
+          selectedOptionIndex: (() => {
+            const answer = attempt?.answers[question.id];
+            return Array.isArray(answer) ? answer[0] : answer;
+          })(),
         })),
       submittedAt: attempt?.completedAt ?? null,
       testId: scheduledTest.id,

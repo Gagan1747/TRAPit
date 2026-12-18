@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import type { AnswerValue } from "@trapit/testing";
 
 import { getUserActor } from "../../../../../../lib/user-api";
 import { getTestParticipantSession, saveTestParticipantSession } from "../../../../../../lib/testing-store";
@@ -26,12 +27,13 @@ export async function POST(request: Request, context: { params: { testId: string
     if (participantName !== undefined && typeof participantName !== "string") throw new Error("Enter a valid participant name.");
     if (revision !== undefined && typeof revision !== "number") throw new Error("Invalid answer revision.");
     if (elapsedMs !== undefined && (typeof elapsedMs !== "number" || !Number.isFinite(elapsedMs) || elapsedMs < 0)) throw new Error("Invalid elapsed time.");
-    let validatedAnswers: Record<string, number | undefined> | undefined;
+    let validatedAnswers: Record<string, AnswerValue | undefined> | undefined;
     if (answers !== undefined) {
       if (!answers || typeof answers !== "object" || Array.isArray(answers)) throw new Error("Invalid answers.");
       validatedAnswers = {};
       for (const [id, option] of Object.entries(answers)) {
-        if (typeof option !== "number" || !Number.isInteger(option)) throw new Error("Invalid answer option.");
+        const isOption = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value);
+        if (!isOption(option) && !(Array.isArray(option) && option.length <= 10 && option.every(isOption))) throw new Error("Invalid answer option.");
         validatedAnswers[id] = option;
       }
     }

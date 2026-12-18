@@ -253,6 +253,44 @@ export async function resolveAssignedCategoryForSession(session: AuthSession) {
   return assignment?.category ?? session.userCategory ?? defaultNormalUserCategory;
 }
 
+const USAGE_PERIOD_MS = 30 * 86_400_000;
+
+// Periods that began before the reduced Test limits took effect keep the earlier limits until they end.
+const REDUCED_TEST_LIMITS_EFFECTIVE_AT = new Date(process.env.TRAPIT_REDUCED_TEST_LIMITS_EFFECTIVE_AT ?? "2026-12-19T00:00:00.000Z").getTime();
+const LEGACY_TEST_LIMITS: Record<NormalUserCategory, number> = {
+  "trapit-normal": 0,
+  "trapit-pro": 10,
+  "trapit-pro-max": 20,
+};
+
+export function getScheduledTestLimit(category: NormalUserCategory, periodStartsAt?: string | null) {
+  const current = getNormalUserCategoryDefinition(category).test.maxScheduledTestsPerMonth;
+  const periodStart = periodStartsAt ? new Date(periodStartsAt).getTime() : Number.NaN;
+
+  if (Number.isFinite(periodStart) && Number.isFinite(REDUCED_TEST_LIMITS_EFFECTIVE_AT) && periodStart < REDUCED_TEST_LIMITS_EFFECTIVE_AT) {
+    return Math.max(current, LEGACY_TEST_LIMITS[category]);
+  }
+
+  return current;
+}
+
+// A usage period is 30 days counted from the payment/upgrade that started the current category.
+// Users without an active paid assignment fall back to 30-day windows from the start of the month.
+export async function getUsagePeriod(user: { identifier?: string | null; sub?: string | null }) {
+  const state = await readState();
+  const assignment = findLatestActiveAssignment(state, user);
+  const now = Date.now();
+  const anchorTime = assignment ? new Date(assignment.assignedAt).getTime() : new Date(new Date().getFullYear(), new Date().getMonth(), 1).getTime();
+  const anchor = Number.isFinite(anchorTime) ? anchorTime : now;
+  const elapsedPeriods = Math.max(0, Math.floor((now - anchor) / USAGE_PERIOD_MS));
+  const startTime = anchor + elapsedPeriods * USAGE_PERIOD_MS;
+
+  return {
+    endsAt: new Date(startTime + USAGE_PERIOD_MS).toISOString(),
+    startsAt: new Date(startTime).toISOString(),
+  };
+}
+
 export async function getUserCategorySnapshot(input: {
   identifier: string | null;
   currentCategory: NormalUserCategory;
@@ -266,6 +304,7 @@ export async function getUserCategorySnapshot(input: {
       new Date(rightRequest.requestedAt).getTime() - new Date(leftRequest.requestedAt).getTime(),
     );
   const activeAssignment = findLatestActiveAssignment(state, input);
+  const usagePeriod = await getUsagePeriod(input);
 
   return {
     activeAssignment,
@@ -273,6 +312,8 @@ export async function getUserCategorySnapshot(input: {
     currentCategory: input.currentCategory,
     currentCategoryLabel: normalUserCategoryLabels[input.currentCategory],
     requests,
+    scheduledTestLimit: getScheduledTestLimit(input.currentCategory, usagePeriod.startsAt),
+    usagePeriod,
   };
 }
 

@@ -67,6 +67,36 @@ const TERMS_OF_SERVICE = [
   "7.3 Limitation of Liability: To the maximum extent permitted under applicable law, TRAPit.in shall not be liable for any indirect, incidental, special, consequential, or punitive damages, or for any loss of data, revenue, profits, goodwill, or opportunity arising out of or in connection with your use of or inability to use the platform, subscription services, or user-to-user transactions.",
 ];
 
+async function getCurrentPushEndpoint() {
+  try {
+    if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return undefined;
+    const registration = await navigator.serviceWorker.getRegistration("/");
+    return (await registration?.pushManager.getSubscription())?.endpoint;
+  } catch {
+    return undefined;
+  }
+}
+
+// Drops the previous account's push subscription and locally cached data so nothing carries over to the new account.
+async function clearPreviousAccountBrowserData() {
+  try {
+    const registration = await navigator.serviceWorker?.getRegistration("/");
+    await (await registration?.pushManager.getSubscription())?.unsubscribe();
+  } catch {
+    // The device may not support push; nothing to remove.
+  }
+
+  try {
+    for (const storage of [window.localStorage, window.sessionStorage]) {
+      for (const key of Object.keys(storage)) {
+        if (key.toLowerCase().startsWith("trapit")) storage.removeItem(key);
+      }
+    }
+  } catch {
+    // Storage can be unavailable in private browsing.
+  }
+}
+
 async function readAuthResponse<T>(response: Response, fallbackMessage: string): Promise<T> {
   const contentType = response.headers.get("content-type") ?? "";
 
@@ -265,8 +295,9 @@ export function AuthForm({ mode }: AuthFormProps) {
         return;
       }
 
+      const pushEndpoint = await getCurrentPushEndpoint();
       const response = await fetch("/api/auth/sign-in", {
-        body: JSON.stringify({ acceptedTerms: hasAcceptedTerms, phoneNumber: combinedPhoneNumber, password }),
+        body: JSON.stringify({ acceptedTerms: hasAcceptedTerms, phoneNumber: combinedPhoneNumber, password, pushEndpoint }),
         headers: {
           "Content-Type": "application/json",
         },
@@ -276,6 +307,7 @@ export function AuthForm({ mode }: AuthFormProps) {
         error?: string;
         redirectTo?: string;
         requiresTermsConsent?: boolean;
+        switchedAccount?: boolean;
       }>(response, "Sign-in failed.");
 
       if (!response.ok && payload.requiresTermsConsent) {
@@ -286,6 +318,10 @@ export function AuthForm({ mode }: AuthFormProps) {
 
       if (!response.ok || !payload.redirectTo) {
         throw new Error(payload.error ?? "Sign-in failed.");
+      }
+
+      if (payload.switchedAccount) {
+        await clearPreviousAccountBrowserData();
       }
 
       router.push(redirectPath || payload.redirectTo);

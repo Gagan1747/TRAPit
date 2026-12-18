@@ -160,6 +160,7 @@ main {
 
 .page-shell {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   min-height: 100vh;
   padding: 32px;
 }
@@ -400,6 +401,8 @@ main {
   border-radius: 16px;
   padding: 14px;
   background: rgba(255, 255, 255, 0.55);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .dashboard-grid {
@@ -1664,6 +1667,77 @@ main {
   overflow-y: auto;
   overscroll-behavior: contain;
   padding-right: 4px;
+}
+
+/* Exactly six slots are visible at a time; the rest scroll. */
+.apportion-slot-grid.is-six-rows {
+  grid-auto-rows: 48px;
+  max-height: calc(6 * 48px + 5 * 8px);
+  scroll-snap-type: y proximity;
+}
+
+.apportion-slot-grid.is-six-owner-rows {
+  grid-auto-rows: 72px;
+  max-height: calc(6 * 72px + 5 * 8px);
+  scroll-snap-type: y proximity;
+}
+
+.apportion-slot-grid.is-six-rows > *,
+.apportion-slot-grid.is-six-owner-rows > * {
+  scroll-snap-align: start;
+}
+
+.apportion-owner-slot-notes {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 0.78rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.apportion-time-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.apportion-booked-only-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.85rem;
+}
+
+.apportion-maps-link {
+  display: inline-block;
+  margin-top: 6px;
+  font-size: 0.82rem;
+  text-decoration: underline;
+}
+
+.apportion-bottom-action-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.my-appointment-card {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+}
+
+.my-appointment-left {
+  display: grid;
+  gap: 2px;
+}
+
+.my-appointments-drawer .apportion-thread-body {
+  display: grid;
+  align-content: start;
+  gap: 8px;
+  overflow-y: auto;
 }
 
 .apportion-date-appointment-count {
@@ -3749,8 +3823,81 @@ input[type="time"]::-webkit-calendar-picker-indicator {
 
 .option-list,
 .question-list,
+.search-test-result {
+  display: grid;
+  gap: 4px;
+  width: 100%;
+  text-align: left;
+  cursor: pointer;
+}
+
+.add-option-button {
+  justify-self: start;
+  min-width: 44px;
+}
+
+/* Selectable cards in the Schedule Poll window: dark with white text when selected, light with muted text otherwise. */
+.business-choice-button.poll-choice-card {
+  border-color: #dbe2e6;
+  background: #eef2f4;
+  color: #8a959b;
+}
+
+.business-choice-button.poll-choice-card[aria-pressed="true"] {
+  border-color: #176b62;
+  background: #176b62;
+  color: #ffffff;
+}
+
+.business-choice-button.poll-choice-card:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.business-choice-button.poll-select-card {
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 12px;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.assessment-log-row-clickable {
+  cursor: pointer;
+}
+
+.assessment-log-row-clickable:hover,
+.assessment-log-row-clickable:focus-visible {
+  background: rgba(117, 179, 255, 0.14);
+  outline: none;
+}
+
+.role-option.ordering-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.ordering-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ordering-position {
+  flex: 0 0 auto;
+  font-weight: 700;
+}
+
+.ordering-controls {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 6px;
+}
+
 .answer-grid {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
 }
 
@@ -3773,6 +3920,8 @@ input[type="time"]::-webkit-calendar-picker-indicator {
 }
 
 .question-card {
+  min-width: 0;
+  overflow-wrap: anywhere;
   padding: 18px;
   border-radius: 20px;
   border: 1px solid var(--line);
@@ -3805,6 +3954,7 @@ input[type="time"]::-webkit-calendar-picker-indicator {
 
 .question-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -4369,8 +4519,14 @@ button:disabled {
 
 .game-page-stack {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 18px;
   width: 100%;
+  min-width: 0;
+}
+
+.game-page-stack > * {
+  min-width: 0;
 }
 
 .game-user-banner {
@@ -4378,7 +4534,10 @@ button:disabled {
   top: 12px;
   z-index: 5;
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   justify-content: space-between;
+  min-width: 0;
   gap: 18px;
   padding: 14px 18px;
   border: 1px solid var(--border-color, #d8dbe5);
@@ -4618,6 +4777,12 @@ button:disabled {
 
   .game-user-banner {
     top: 8px;
+    gap: 10px;
+    padding: 10px 12px;
+  }
+
+  .game-user-banner > .test-runner-timer {
+    min-width: 0;
   }
 
   .game-role-selector {
@@ -5068,6 +5233,134 @@ button:disabled {
   width: min(500px, calc(100vw - 28px));
 }
 
+.whatsapp-inbox-drawer {
+  width: min(860px, calc(100vw - 28px));
+}
+
+.whatsapp-inbox-layout {
+  display: grid;
+  grid-template-columns: minmax(180px, 0.8fr) minmax(0, 1.6fr);
+  gap: 12px;
+  min-height: 360px;
+}
+
+.whatsapp-thread-list {
+  display: grid;
+  align-content: start;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  max-height: 60vh;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.whatsapp-thread-item {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  padding: 8px 10px;
+  text-align: left;
+  border: 1px solid var(--line, #d7dce5);
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.whatsapp-thread-item.is-active {
+  border-color: var(--accent-deep, #5b3fb0);
+}
+
+.whatsapp-thread-item small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.whatsapp-thread-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.whatsapp-unread-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  margin-left: 6px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 999px;
+  background: #dc2626;
+  color: #fff;
+  font-size: 0.75rem;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.whatsapp-thread-pane {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto auto;
+  gap: 8px;
+  min-width: 0;
+}
+
+.whatsapp-thread-messages {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 50vh;
+  overflow-y: auto;
+}
+
+.whatsapp-message {
+  max-width: 85%;
+  padding: 8px 10px;
+  border-radius: 12px;
+  overflow-wrap: anywhere;
+}
+
+.whatsapp-message p {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.whatsapp-message small {
+  display: block;
+  margin-top: 2px;
+  opacity: 0.7;
+}
+
+.whatsapp-message.is-incoming {
+  align-self: flex-start;
+  background: rgba(100, 116, 139, 0.15);
+}
+
+.whatsapp-message.is-outgoing {
+  align-self: flex-end;
+  background: rgba(21, 128, 61, 0.18);
+}
+
+.whatsapp-reply-form {
+  display: flex;
+  gap: 8px;
+}
+
+.whatsapp-reply-form input {
+  flex: 1;
+  min-width: 0;
+}
+
+@media (max-width: 640px) {
+  .whatsapp-inbox-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 .upgrade-modal-actions {
   justify-content: flex-end;
 }
@@ -5181,6 +5474,7 @@ button:disabled {
 
 .pre-test-unified-card {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
 }
 
@@ -5304,6 +5598,51 @@ button:disabled {
 .group-payment-month.is-payable:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+button.group-payment-month.is-present {
+  cursor: pointer;
+}
+
+.group-payment-indicator {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 18px;
+  font-size: 1.05rem;
+  line-height: 1;
+}
+
+.group-payment-indicator.is-settled {
+  color: #15803d;
+  font-weight: 900;
+}
+
+.group-payment-indicator.is-upcoming {
+  color: inherit;
+  font-weight: 400;
+}
+
+.group-payment-indicator.is-overdue {
+  color: #dc2626;
+  font-weight: 900;
+}
+
+.group-payment-indicator.is-processing {
+  width: 16px;
+  height: 16px;
+  border: 2px solid rgba(100, 116, 139, 0.35);
+  border-top-color: var(--accent-deep, #5b3fb0);
+  border-radius: 50%;
+  animation: apportionSpin 0.9s linear infinite;
+}
+
+.group-payment-commitment-text {
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--line, #d7dce5);
+  border-radius: 10px;
+  overflow-wrap: anywhere;
 }
 
 .notification-whatsapp-setting {

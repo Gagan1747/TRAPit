@@ -1,19 +1,28 @@
 import { NextResponse } from "next/server";
-import { type PollParticipantType, type PollQuestionDraft, type PollRecurrenceFrequency, type WorkspaceBranding } from "@trapit/testing";
+import { POLL_MAX_DURATION_MS, POLL_SERIES_INSTANCE_COUNT, type PollParticipantType, type PollQuestionDraft, type PollRecurrenceFrequency, type WorkspaceBranding } from "@trapit/testing";
 
 import { getWorkspaceActor } from "../../../../lib/workspace-actor";
 import { assertCanCreatePollQuestions, assertCanSchedulePoll } from "../../../../lib/user-category-limits";
+import { getUsagePeriod } from "../../../../lib/user-category-store";
 import {
   createPollQuestions,
   createScheduledPoll,
   deletePollQuestion,
   listPollQuestions,
   listScheduledPolls,
+  startScheduledPoll,
+  stopScheduledPoll,
   updatePollQuestion,
   updateScheduledPoll,
 } from "../../../../lib/testing-store";
 
+const REPEAT_FREQUENCIES: PollRecurrenceFrequency[] = ["weekly", "biweekly", "four-weekly", "quarterly"];
+
 type PollBody =
+  | {
+      mode?: "start-poll" | "stop-poll";
+      pollId?: string;
+    }
   | {
       drafts?: PollQuestionDraft[];
       mode?: "create-questions";
@@ -136,6 +145,19 @@ export async function POST(request: Request) {
       return NextResponse.json({ pollQuestions, scheduledPolls });
     }
 
+    if (body.mode === "start-poll" || body.mode === "stop-poll") {
+      if (!body.pollId?.trim()) {
+        return NextResponse.json({ error: "Poll id is required." }, { status: 400 });
+      }
+
+      const scheduledPolls = body.mode === "start-poll"
+        ? await startScheduledPoll({ actorId: actor.sub, pollId: body.pollId })
+        : await stopScheduledPoll({ actorId: actor.sub, pollId: body.pollId });
+      const pollQuestions = await listPollQuestions(actor.sub);
+
+      return NextResponse.json({ pollQuestions, scheduledPolls });
+    }
+
     if (body.mode === "schedule-poll") {
       const typedDrafts = ("drafts" in body && Array.isArray(body.drafts) ? body.drafts : []).filter(Boolean);
       const selectedQuestionIds = ("questionIds" in body && Array.isArray(body.questionIds) ? body.questionIds : []).filter(Boolean);
@@ -144,25 +166,26 @@ export async function POST(request: Request) {
         return NextResponse.json({ error: "Select at least one poll question." }, { status: 400 });
       }
 
-      if (!("startsAt" in body) || !body.startsAt) {
-        return NextResponse.json({ error: "Poll start time is required." }, { status: 400 });
-      }
-
-      if (!("endsAt" in body) || !body.endsAt) {
-        return NextResponse.json({ error: "Poll end time is required." }, { status: 400 });
-      }
-
       if (!("title" in body) || !body.title?.trim()) {
         return NextResponse.json({ error: "Poll topic is required." }, { status: 400 });
       }
 
+      const recurrenceFrequency = body.recurrenceFrequency ?? null;
+
+      if (recurrenceFrequency && !REPEAT_FREQUENCIES.includes(recurrenceFrequency)) {
+        return NextResponse.json({ error: "Choose a valid repeat cadence." }, { status: 400 });
+      }
+
+      // Repeating polls start immediately and run back to back; single polls wait for the creator to start them.
+      const startsAt = new Date().toISOString();
+      const endsAt = recurrenceFrequency ? startsAt : new Date(Date.now() + POLL_MAX_DURATION_MS).toISOString();
       if (actor.role === "user") {
         const existingPolls = await listScheduledPolls(actor.sub);
-        const now = new Date();
+        const period = await getUsagePeriod({ identifier: actor.identifier, sub: actor.sub });
         const openPollsThisMonth = existingPolls.filter((poll) => {
           if (poll.participantType !== "open") return false;
-          const createdAt = new Date(poll.createdAt);
-          return createdAt.getFullYear() === now.getFullYear() && createdAt.getMonth() === now.getMonth();
+          const createdAt = new Date(poll.createdAt).getTime();
+          return createdAt >= new Date(period.startsAt).getTime() && createdAt < new Date(period.endsAt).getTime();
         }).length;
         assertCanSchedulePoll(actor.userCategory, body.participantType ?? "registered", openPollsThisMonth);
       }
@@ -184,15 +207,16 @@ export async function POST(request: Request) {
         createdBy: actor.sub,
         creatorDisplayName: actor.displayName,
         creatorIdentifier: actor.identifier,
-        endsAt: body.endsAt,
+        endsAt,
         generateQrCode: (body.participantType ?? "registered") === "open" && Boolean(body.generateQrCode),
+        manualStart: !recurrenceFrequency,
         openPollRequiresRegistration: Boolean(body.openPollRequiresRegistration),
         participantGroupIds: body.participantGroupIds ?? [],
         participantType: body.participantType ?? "registered",
         questionIds: [...selectedQuestionIds, ...resolvedCreatedQuestionIds],
-        recurrenceCycleCount: body.recurrenceCycleCount ?? null,
-        recurrenceFrequency: body.recurrenceFrequency ?? null,
-        startsAt: body.startsAt,
+        recurrenceCycleCount: recurrenceFrequency ? POLL_SERIES_INSTANCE_COUNT : null,
+        recurrenceFrequency,
+        startsAt,
         title: body.title,
       });
       const pollQuestions = await listPollQuestions(actor.sub);
@@ -211,27 +235,26 @@ export async function POST(request: Request) {
         return NextResponse.json({ error: "Select at least one poll question." }, { status: 400 });
       }
 
-      if (!("startsAt" in body) || !body.startsAt) {
-        return NextResponse.json({ error: "Poll start time is required." }, { status: 400 });
-      }
-
-      if (!("endsAt" in body) || !body.endsAt) {
-        return NextResponse.json({ error: "Poll end time is required." }, { status: 400 });
-      }
-
       if (!("title" in body) || !body.title?.trim()) {
         return NextResponse.json({ error: "Poll topic is required." }, { status: 400 });
       }
 
+      const existingForUpdate = (await listScheduledPolls(actor.sub)).find((poll) => poll.id === body.pollId);
+
+      // Only single polls that are still waiting to be started can be edited; their timing never changes.
+      if (!existingForUpdate || existingForUpdate.seriesId || !existingForUpdate.manualStart || existingForUpdate.startedAt) {
+        return NextResponse.json({ error: "Only polls that have not been started can be edited." }, { status: 400 });
+      }
+
       if (actor.role === "user") {
         const existingPolls = await listScheduledPolls(actor.sub);
-        const now = new Date();
+        const period = await getUsagePeriod({ identifier: actor.identifier, sub: actor.sub });
         const openPollsThisMonth = existingPolls
           .filter((poll) => poll.id !== body.pollId)
           .filter((poll) => {
             if (poll.participantType !== "open") return false;
-            const createdAt = new Date(poll.createdAt);
-            return createdAt.getFullYear() === now.getFullYear() && createdAt.getMonth() === now.getMonth();
+            const createdAt = new Date(poll.createdAt).getTime();
+            return createdAt >= new Date(period.startsAt).getTime() && createdAt < new Date(period.endsAt).getTime();
           }).length;
         assertCanSchedulePoll(actor.userCategory, body.participantType ?? "registered", openPollsThisMonth);
       }
@@ -253,16 +276,16 @@ export async function POST(request: Request) {
         createdBy: actor.sub,
         creatorDisplayName: actor.displayName,
         creatorIdentifier: actor.identifier,
-        endsAt: body.endsAt,
+        endsAt: existingForUpdate.endsAt,
         generateQrCode: (body.participantType ?? "registered") === "open" && Boolean(body.generateQrCode),
         openPollRequiresRegistration: Boolean(body.openPollRequiresRegistration),
         participantGroupIds: body.participantGroupIds ?? [],
         participantType: body.participantType ?? "registered",
         pollId: body.pollId,
         questionIds: [...selectedQuestionIds, ...resolvedCreatedQuestionIds],
-        recurrenceCycleCount: body.recurrenceCycleCount ?? null,
-        recurrenceFrequency: body.recurrenceFrequency ?? null,
-        startsAt: body.startsAt,
+        recurrenceCycleCount: null,
+        recurrenceFrequency: null,
+        startsAt: existingForUpdate.startsAt,
         title: body.title,
       });
       const pollQuestions = await listPollQuestions(actor.sub);

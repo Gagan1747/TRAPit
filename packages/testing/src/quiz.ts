@@ -1,5 +1,5 @@
-export const MIN_OPTION_COUNT = 4;
-export const MAX_OPTION_COUNT = 5;
+export const MIN_OPTION_COUNT = 2;
+export const MAX_OPTION_COUNT = 10;
 export const GAME_QUESTION_COUNT = 20;
 export const LEGACY_GAME_QUESTION_DURATION_MS = 15_000;
 export const GAME_QUESTION_DURATION_MS = 30_000;
@@ -50,20 +50,120 @@ export function dedupeParticipantIdentifiers(identifiers: string[]) {
   }, []);
 }
 
+export type QuestionType = "objective" | "ordering";
+
+// A single-answer question stores one option index; multi-answer and ordering questions store an array of option indexes.
+export type AnswerValue = number | number[];
+
 export type ObjectiveQuestion = {
   correctOptionIndex: number;
+  // All correct options for multi-answer objective questions. Always includes correctOptionIndex.
+  correctOptionIndexes?: number[];
   id: string;
   imageDataUrl?: string | null;
   options: string[];
   prompt: string;
+  // "ordering" questions store their options in the correct order.
+  questionType?: QuestionType;
 };
 
 export type QuestionDraft = {
   correctOptionIndex: number;
+  correctOptionIndexes?: number[];
   imageDataUrl?: string | null;
   options: string[];
   prompt: string;
+  questionType?: QuestionType;
 };
+
+export function getQuestionType(question: Pick<ObjectiveQuestion, "questionType">): QuestionType {
+  return question.questionType === "ordering" ? "ordering" : "objective";
+}
+
+export function getCorrectOptionIndexes(
+  question: Pick<ObjectiveQuestion, "correctOptionIndex" | "correctOptionIndexes" | "options" | "questionType">,
+): number[] {
+  if (getQuestionType(question) === "ordering") {
+    return question.options.map((_, index) => index);
+  }
+
+  const indexes = (question.correctOptionIndexes ?? []).filter(
+    (index) => Number.isInteger(index) && index >= 0 && index < question.options.length,
+  );
+
+  return indexes.length ? Array.from(new Set(indexes)).sort((left, right) => left - right) : [question.correctOptionIndex];
+}
+
+export function allowsMultipleAnswers(question: Pick<ObjectiveQuestion, "correctOptionIndex" | "correctOptionIndexes" | "options" | "questionType">) {
+  return getQuestionType(question) === "objective" && getCorrectOptionIndexes(question).length > 1;
+}
+
+export function isAnswerProvided(answer: AnswerValue | undefined | null) {
+  return typeof answer === "number" || (Array.isArray(answer) && answer.length > 0);
+}
+
+export function isAnswerCorrect(
+  question: Pick<ObjectiveQuestion, "correctOptionIndex" | "correctOptionIndexes" | "options" | "questionType">,
+  answer: AnswerValue | undefined | null,
+) {
+  if (!isAnswerProvided(answer)) {
+    return false;
+  }
+
+  if (getQuestionType(question) === "ordering") {
+    return Array.isArray(answer)
+      && answer.length === question.options.length
+      && answer.every((optionIndex, position) => optionIndex === position);
+  }
+
+  const correctIndexes = getCorrectOptionIndexes(question);
+  const selectedIndexes = Array.isArray(answer) ? answer : [answer as number];
+
+  return correctIndexes.length === new Set(selectedIndexes).size
+    && selectedIndexes.every((index) => correctIndexes.includes(index));
+}
+
+export function isAnswerValidForQuestion(
+  question: Pick<ObjectiveQuestion, "correctOptionIndex" | "correctOptionIndexes" | "options" | "questionType">,
+  answer: unknown,
+) {
+  const optionCount = question.options.length;
+  const isOptionIndex = (value: unknown): value is number =>
+    typeof value === "number" && Number.isInteger(value) && value >= 0 && value < optionCount;
+
+  if (getQuestionType(question) === "ordering") {
+    return Array.isArray(answer)
+      && answer.length === optionCount
+      && answer.every(isOptionIndex)
+      && new Set(answer).size === optionCount;
+  }
+
+  if (Array.isArray(answer)) {
+    return allowsMultipleAnswers(question)
+      && answer.length > 0
+      && answer.every(isOptionIndex)
+      && new Set(answer).size === answer.length;
+  }
+
+  return isOptionIndex(answer);
+}
+
+// Deterministic participant-specific order for ordering questions; never returns the correct order.
+export function shuffleOrderingIndexesWithSeed(optionCount: number, seedInput: string) {
+  const identity = Array.from({ length: optionCount }, (_, index) => index);
+
+  if (optionCount < 2) {
+    return identity;
+  }
+
+  let shuffled = shuffleWithSeed(identity, seedInput);
+
+  for (let attempt = 1; shuffled.every((value, index) => value === index) && attempt < 8; attempt += 1) {
+    shuffled = shuffleWithSeed(identity, `${seedInput}:${attempt}`);
+  }
+
+  return shuffled.every((value, index) => value === index) ? [...identity.slice(1), identity[0]] : shuffled;
+}
 
 export type TestResult = {
   correctMarks?: number;
@@ -121,7 +221,12 @@ export type PollResponseMode =
   | "open-registered-anonymous"
   | "open-unregistered-anonymous";
 
-export type PollRecurrenceFrequency = "weekly" | "biweekly" | "monthly";
+export type PollRecurrenceFrequency = "weekly" | "biweekly" | "four-weekly" | "monthly" | "quarterly";
+
+// A repeating poll runs exactly this many back-to-back instances.
+export const POLL_SERIES_INSTANCE_COUNT = 10;
+// A single poll closes one week after it is scheduled if never started, and one week after it is started.
+export const POLL_MAX_DURATION_MS = 7 * 24 * 60 * 60 * 1000;
 
 export type PollRecurrenceCycle = {
   cycleIndex: number;
@@ -201,7 +306,12 @@ export type ScheduledPoll = {
   endsAt: string;
   groupNames?: string[];
   hasSubmitted?: boolean;
+  isLocked?: boolean;
   id: string;
+  // Single polls are started by the creator; until then they stay "scheduled" and close after one week.
+  manualStart?: boolean;
+  startedAt?: string | null;
+  stoppedAt?: string | null;
   openPollRequiresRegistration?: boolean;
   participantGroupIds: string[];
   participantType: PollParticipantType;
@@ -253,9 +363,35 @@ export type ParticipantGroup = {
   ownerLabel?: string | null;
   participantIds: string[];
   paymentTrackingEnabled?: boolean;
+  paymentCommitment?: string | null;
   shareCode: string | null;
   updatedAt: string;
 };
+
+export const GROUP_PAYMENT_COMMITMENT_MAX_LENGTH = 100;
+
+export const GROUP_PAYMENT_DEFAULT_COMMITMENT = "The group creator has not added a commitment note yet.";
+
+// Razorpay settles on a T+2 working-day cycle; weekends are skipped. Bank holidays can add a day.
+export function estimateGroupPaymentSettlementAt(paidAtIso: string, workingDays = 2) {
+  const date = new Date(paidAtIso);
+  let remaining = workingDays;
+
+  while (remaining > 0) {
+    date.setUTCDate(date.getUTCDate() + 1);
+    const weekday = date.getUTCDay();
+
+    if (weekday !== 0 && weekday !== 6) {
+      remaining -= 1;
+    }
+  }
+
+  return date.toISOString();
+}
+
+export function normalizeGroupPaymentCommitment(value: unknown) {
+  return typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, GROUP_PAYMENT_COMMITMENT_MAX_LENGTH) : "";
+}
 
 export type ParticipantGroupInviteJoinMode = "approval-required" | "automatic";
 
@@ -289,11 +425,21 @@ export type GroupMembershipStatus =
 
 export type GroupAttendanceStatus = "present" | "absent";
 
+export type GroupPaymentSettlementStatus = "processing" | "settled";
+
 export type GroupMonthlyPaymentRecord = {
   amountInr: number;
+  commitmentText?: string | null;
+  estimatedSettlementAt?: string | null;
   orderId?: string | null;
   paidAt: string;
   paymentId?: string | null;
+  // Records created before settlement tracking have no status and count as settled.
+  settledAt?: string | null;
+  settlementId?: string | null;
+  settlementStatus?: GroupPaymentSettlementStatus;
+  transactionId?: string | null;
+  transferId?: string | null;
 };
 
 export type GroupMembershipRecord = {
@@ -328,7 +474,18 @@ export type ScheduledTestStatus = "scheduled" | "live" | "completed";
 
 export type ScheduledTestInviteJoinMode = "approval-required" | "automatic";
 
+export type AnswerKeyChange = {
+  changedAt: string;
+  changedByLabel: string;
+  id: string;
+  newKey: string;
+  previousKey: string;
+  questionId: string;
+  questionPrompt: string;
+};
+
 export type ScheduledTest = {
+  answerKeyChanges?: AnswerKeyChange[];
   assessmentKind?: "standard" | "instant";
   rulesVersion?: 2;
   countdownStartedAt?: string | null;
@@ -362,7 +519,7 @@ export type TestParticipantSession = {
   participantName: string;
   joinedAt: string;
   startedAt: string | null;
-  answers: Record<string, number | undefined>;
+  answers: Record<string, AnswerValue | undefined>;
   elapsedMs?: number;
   updatedAt?: string;
   revision: number;
@@ -436,7 +593,7 @@ export type GameLeaderboardEntry = {
 };
 
 export type TestAttempt = {
-  answers: Record<string, number | undefined>;
+  answers: Record<string, AnswerValue | undefined>;
   completedAt: string;
   id: string;
   participantName?: string;
@@ -893,6 +1050,28 @@ export function createPresentedQuestions(
   const orderedQuestions = shuffleWithSeed(questions, `${seedInput}:question-order`);
 
   return orderedQuestions.map((question) => {
+    if (getQuestionType(question) === "ordering") {
+      const orderingIndexes = shuffleOrderingIndexesWithSeed(question.options.length, `${seedInput}:${question.id}:ordering`);
+
+      return {
+        correctOptionIndex: 0,
+        displayOptions: orderingIndexes.map((optionIndex) => question.options[optionIndex]),
+        originalOptionIndexes: orderingIndexes,
+        question,
+      } satisfies PresentedQuestion;
+    }
+
+    if (allowsMultipleAnswers(question)) {
+      const multiIndexes = shuffleOptionIndexesWithSeed(question.options, `${seedInput}:${question.id}:multi`);
+
+      return {
+        correctOptionIndex: multiIndexes.indexOf(question.correctOptionIndex),
+        displayOptions: multiIndexes.map((optionIndex) => question.options[optionIndex]),
+        originalOptionIndexes: multiIndexes,
+        question,
+      } satisfies PresentedQuestion;
+    }
+
     const fixedTailIndexes = question.options
       .map((option, optionIndex) => ({ option, optionIndex }))
       .filter(({ option }) => isTailLockedOption(option))
@@ -959,10 +1138,12 @@ export function createQuestionFromDraft(draft: QuestionDraft): ObjectiveQuestion
 
   return {
     correctOptionIndex: normalized.correctOptionIndex,
+    ...(normalized.correctOptionIndexes ? { correctOptionIndexes: normalized.correctOptionIndexes } : {}),
     id: createQuestionId(),
     ...(normalized.imageDataUrl !== undefined ? { imageDataUrl: normalized.imageDataUrl } : {}),
     options: normalized.options,
     prompt: normalized.prompt,
+    ...(normalized.questionType ? { questionType: normalized.questionType } : {}),
   };
 }
 
@@ -1192,10 +1373,14 @@ export function normalizeWorkspaceBranding(
 }
 
 export function resolveScheduledPollStatus(
-  poll: Pick<ScheduledPoll, "endsAt" | "startsAt">,
+  poll: Pick<ScheduledPoll, "endsAt" | "startsAt"> & Partial<Pick<ScheduledPoll, "manualStart" | "startedAt">>,
 ): ScheduledPoll["status"] {
   const startsAtMs = new Date(poll.startsAt).getTime();
   const endsAtMs = new Date(poll.endsAt).getTime();
+
+  if (poll.manualStart && !poll.startedAt) {
+    return Date.now() >= endsAtMs ? "completed" : "scheduled";
+  }
 
   if (startsAtMs > Date.now()) {
     return "scheduled";
@@ -1208,17 +1393,20 @@ export function resolveScheduledPollStatus(
   return "live";
 }
 
-function addPollRecurrencePeriod(value: Date, frequency: PollRecurrenceFrequency) {
+function addPollRecurrencePeriod(value: Date, frequency: PollRecurrenceFrequency, periods = 1) {
   const next = new Date(value);
 
-  if (frequency === "weekly" || frequency === "biweekly") {
-    next.setUTCDate(next.getUTCDate() + (frequency === "weekly" ? 7 : 14));
+  if (frequency === "weekly" || frequency === "biweekly" || frequency === "four-weekly") {
+    next.setUTCDate(next.getUTCDate() + periods * (frequency === "weekly" ? 7 : frequency === "biweekly" ? 14 : 28));
     return next;
   }
 
+  // Monthly keeps the same calendar day; quarterly repeats on the same day of every fourth month.
+  // Counting from the first start avoids drifting after a short month clamps the day.
+  const monthStep = (frequency === "quarterly" ? 4 : 1) * periods;
   const originalDay = next.getUTCDate();
   next.setUTCDate(1);
-  next.setUTCMonth(next.getUTCMonth() + 1);
+  next.setUTCMonth(next.getUTCMonth() + monthStep);
   const finalDayOfMonth = new Date(Date.UTC(next.getUTCFullYear(), next.getUTCMonth() + 1, 0)).getUTCDate();
   next.setUTCDate(Math.min(originalDay, finalDayOfMonth));
   return next;
@@ -1243,16 +1431,81 @@ export function buildPollRecurrenceCycles(input: {
   let cycleStart = firstStart;
 
   for (let cycleIndex = 0; cycleIndex < input.cycleCount; cycleIndex += 1) {
-    const cycleEnd = addPollRecurrencePeriod(cycleStart, input.frequency);
+    // Quarterly counts from the first start so a short month never shifts the day of later instances.
+    const isQuarterly = input.frequency === "quarterly";
+    const start = isQuarterly ? addPollRecurrencePeriod(firstStart, input.frequency, cycleIndex) : cycleStart;
+    const cycleEnd = isQuarterly
+      ? addPollRecurrencePeriod(firstStart, input.frequency, cycleIndex + 1)
+      : addPollRecurrencePeriod(cycleStart, input.frequency);
     cycles.push({
       cycleIndex,
       endsAt: cycleEnd.toISOString(),
-      startsAt: cycleStart.toISOString(),
+      startsAt: start.toISOString(),
     });
     cycleStart = cycleEnd;
   }
 
   return cycles;
+}
+
+// Legacy single polls were scheduled for a future time; they now wait for their creator to start them.
+export function normalizeLegacyScheduledPoll<T extends ScheduledPoll>(poll: T): T {
+  if (poll.seriesId || poll.manualStart || poll.recurrenceFrequency || new Date(poll.startsAt).getTime() <= Date.now()) {
+    return poll;
+  }
+
+  return {
+    ...poll,
+    endsAt: new Date(new Date(poll.createdAt).getTime() + POLL_MAX_DURATION_MS).toISOString(),
+    manualStart: true,
+    startedAt: null,
+    startsAt: poll.createdAt,
+  };
+}
+
+// Starts a single poll that is waiting for its creator: it runs until stopped or for at most one week.
+export function buildPollStartUpdate(
+  poll: Pick<ScheduledPoll, "endsAt" | "manualStart" | "startedAt">,
+  nowMs = Date.now(),
+) {
+  if (!poll.manualStart) {
+    throw new Error("Repeating polls start automatically.");
+  }
+
+  if (poll.startedAt) {
+    throw new Error("This poll has already been started.");
+  }
+
+  if (nowMs >= new Date(poll.endsAt).getTime()) {
+    throw new Error("This poll closed because it was not started within one week of scheduling.");
+  }
+
+  const startedAt = new Date(nowMs).toISOString();
+
+  return {
+    endsAt: new Date(nowMs + POLL_MAX_DURATION_MS).toISOString(),
+    startedAt,
+    startsAt: startedAt,
+  };
+}
+
+// Stopping ends the running instance now and removes instances that have not started, which ends a repeating series.
+export function planPollStop(polls: ScheduledPoll[], target: ScheduledPoll, nowMs = Date.now()) {
+  const related = target.seriesId ? polls.filter((poll) => poll.seriesId === target.seriesId) : [target];
+  const nowIso = new Date(nowMs).toISOString();
+  const isWaitingForStart = (poll: ScheduledPoll) => Boolean(poll.manualStart && !poll.startedAt);
+  const removeIds = related
+    .filter((poll) => !isWaitingForStart(poll) && new Date(poll.startsAt).getTime() > nowMs)
+    .map((poll) => poll.id);
+  const updates = related
+    .filter((poll) => !removeIds.includes(poll.id) && new Date(poll.endsAt).getTime() > nowMs)
+    .map((poll) => ({ ...poll, endsAt: nowIso, stoppedAt: nowIso, updatedAt: nowIso }));
+
+  if (!updates.length && !removeIds.length) {
+    throw new Error("This poll has already ended.");
+  }
+
+  return { removeIds, updates };
 }
 
 export function findActivePollRecurrenceCycle(
@@ -1374,11 +1627,24 @@ export function normalizeDraft(draft: QuestionDraft): QuestionDraft {
     : draft.imageDataUrl === null
       ? null
       : undefined;
+  const options = (draft.options ?? []).map((option) => (option ?? "").trim());
+  const questionType: QuestionType = draft.questionType === "ordering" ? "ordering" : "objective";
+  const correctIndexes = questionType === "objective"
+    ? Array.from(new Set([draft.correctOptionIndex, ...(draft.correctOptionIndexes ?? [])]
+        .filter((index): index is number => Number.isInteger(index))))
+        .sort((left, right) => left - right)
+    : [];
+  const hasMultipleCorrect = correctIndexes.length > 1 && (draft.correctOptionIndexes?.length ?? 0) > 1;
+
   return {
-    correctOptionIndex: draft.correctOptionIndex,
+    correctOptionIndex: questionType === "ordering"
+      ? 0
+      : hasMultipleCorrect ? correctIndexes[0] : draft.correctOptionIndex,
+    ...(hasMultipleCorrect ? { correctOptionIndexes: correctIndexes } : {}),
     ...(imageDataUrl !== undefined ? { imageDataUrl } : {}),
-    options: (draft.options ?? []).map((option) => (option ?? "").trim()),
+    options,
     prompt: (draft.prompt ?? "").trim(),
+    ...(questionType === "ordering" ? { questionType } : {}),
   };
 }
 
@@ -1393,16 +1659,21 @@ export function validateQuestionDraft(draft: QuestionDraft): string | null {
     normalized.options.length < MIN_OPTION_COUNT ||
     normalized.options.length > MAX_OPTION_COUNT
   ) {
-    return "Questions must have 4 or 5 options.";
+    return `Questions must have ${MIN_OPTION_COUNT} to ${MAX_OPTION_COUNT} options.`;
   }
 
   if (normalized.options.some((option) => !option)) {
     return "Each option must be filled in.";
   }
 
+  if (normalized.questionType === "ordering") {
+    return null;
+  }
+
+  const correctIndexes = normalized.correctOptionIndexes ?? [normalized.correctOptionIndex];
+
   if (
-    normalized.correctOptionIndex < 0 ||
-    normalized.correctOptionIndex >= normalized.options.length
+    correctIndexes.some((index) => index < 0 || index >= normalized.options.length)
   ) {
     return "Select the correct answer.";
   }
@@ -1412,15 +1683,15 @@ export function validateQuestionDraft(draft: QuestionDraft): string | null {
 
 export function scoreObjectiveTest(
   questions: ObjectiveQuestion[],
-  answers: Record<string, number | undefined>,
+  answers: Record<string, AnswerValue | undefined>,
   startedAt: number,
   completedAt: number,
 ): TestResult {
   const attemptedCount = questions.filter(
-    (question) => typeof answers[question.id] === "number",
+    (question) => isAnswerProvided(answers[question.id]),
   ).length;
   const correctCount = questions.filter(
-    (question) => answers[question.id] === question.correctOptionIndex,
+    (question) => isAnswerCorrect(question, answers[question.id]),
   ).length;
 
   return {
@@ -1577,13 +1848,13 @@ function resolveAnswerIndex(answerToken: string, options: string[]) {
     return -1;
   }
 
-  const letterMatch = normalizedAnswer.match(/^([A-E])$/i);
+  const letterMatch = normalizedAnswer.match(/^([A-J])$/i);
 
   if (letterMatch) {
     return letterMatch[1].toUpperCase().charCodeAt(0) - 65;
   }
 
-  const numericMatch = normalizedAnswer.match(/^([1-5])$/);
+  const numericMatch = normalizedAnswer.match(/^([1-9])$/);
 
   if (numericMatch) {
     return Number(numericMatch[1]) - 1;
@@ -1592,6 +1863,23 @@ function resolveAnswerIndex(answerToken: string, options: string[]) {
   return options.findIndex(
     (option) => option.trim().toLowerCase() === normalizedAnswer.toLowerCase(),
   );
+}
+
+// Accepts "B", "A, C", "A and C", "A;C" or "AC" and returns every matched option index (-1 for unmatched tokens).
+function resolveAnswerIndexes(answerToken: string, options: string[]) {
+  const trimmedToken = answerToken.trim();
+  const wholeMatch = resolveAnswerIndex(trimmedToken, options);
+
+  if (wholeMatch >= 0) {
+    return [wholeMatch];
+  }
+
+  const tokens = /^[A-J]{2,}$/i.test(trimmedToken)
+    ? trimmedToken.split("")
+    : trimmedToken.split(/\s*(?:,|;|&|\band\b)\s*|\s+/i).filter(Boolean);
+  const indexes = tokens.map((token) => resolveAnswerIndex(token, options));
+
+  return indexes.length ? Array.from(new Set(indexes)).sort((left, right) => left - right) : [-1];
 }
 
 function parseQuestionBlock(block: string, index: number): ImportCandidate {
@@ -1615,7 +1903,7 @@ function parseQuestionBlock(block: string, index: number): ImportCandidate {
       continue;
     }
 
-    const optionMatch = line.match(/^(?:option\s*)?([A-E1-5])[\).:\-]\s*(.+)$/i);
+    const optionMatch = line.match(/^(?:option\s*)?([A-J1-9])[\).:\-]\s*(.+)$/i);
 
     if (optionMatch) {
       optionEntries.push({
@@ -1631,8 +1919,11 @@ function parseQuestionBlock(block: string, index: number): ImportCandidate {
   const orderedOptions = optionEntries
     .sort((left, right) => left.key.localeCompare(right.key))
     .map((entry) => entry.value);
+  const answerIndexes = answerToken ? resolveAnswerIndexes(answerToken, orderedOptions) : [-1];
+  const hasUnmatchedAnswer = answerIndexes.some((answerIndex) => answerIndex < 0 || answerIndex >= orderedOptions.length);
   const draft: QuestionDraft = {
-    correctOptionIndex: resolveAnswerIndex(answerToken, orderedOptions),
+    correctOptionIndex: answerIndexes[0] ?? -1,
+    ...(answerIndexes.length > 1 && !hasUnmatchedAnswer ? { correctOptionIndexes: answerIndexes } : {}),
     options: orderedOptions,
     prompt: promptParts.join(" ").trim(),
   };
@@ -1658,7 +1949,7 @@ function parseQuestionBlock(block: string, index: number): ImportCandidate {
     });
   }
 
-  if (orderedOptions.length && draft.correctOptionIndex < 0) {
+  if (orderedOptions.length && answerToken && hasUnmatchedAnswer) {
     issues.push({
       code: "answer",
       message: "Correct answer did not match any detected option.",

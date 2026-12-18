@@ -2,6 +2,7 @@ import "server-only";
 
 import { isAppointmentBusinessProfileComplete } from "./appointment-locations";
 import { matchesGroupShareCode } from "./group-invite-path";
+import { buildGroupLink, buildTestLink, getPublicBaseUrl } from "./public-links";
 import { reconcileBrowserNotificationIntents, type BrowserSchedule } from "./notification-store";
 import { formatPhoneNumberForDisplay } from "./privacy";
 import {
@@ -18,12 +19,27 @@ import {
   createGroupJoinRequest as createStoredGroupJoinRequest,
   createEmptyTestingWorkspaceState,
   createEntityId,
+  allowsMultipleAnswers,
+  buildPollStartUpdate,
+  normalizeLegacyScheduledPoll,
+  planPollStop,
+  getCorrectOptionIndexes,
+  getQuestionType,
+  isAnswerCorrect,
+  isAnswerProvided,
+  isAnswerValidForQuestion,
+  type AnswerKeyChange,
+  type AnswerValue,
   createParticipantGroup,
   createParticipantProfile,
   createPresentedQuestions,
   createPersistentPollQuestion,
   createPersistentQuestion,
   dedupeParticipantIdentifiers,
+  estimateGroupPaymentSettlementAt,
+  GROUP_PAYMENT_COMMITMENT_MAX_LENGTH,
+  GROUP_PAYMENT_DEFAULT_COMMITMENT,
+  normalizeGroupPaymentCommitment,
   GAME_CORRECT_POINTS,
   GAME_INCORRECT_POINTS,
   GAME_LAUNCH_COUNTDOWN_MS,
@@ -52,6 +68,7 @@ import {
   participantIdentifiersMatch as identifiersMatch,
   previewQuestionImport,
   previewPollQuestionImport,
+  resolveScheduledPollStatus,
   resolveScheduledTestStatus,
   selectQuestionIdsForScheduledTest,
   scoreObjectiveTest,
@@ -107,6 +124,8 @@ import {
   listScheduledPollsFromBackend,
   recordPollAttemptInBackend,
   recordRegisteredPollAttemptInBackend,
+  startScheduledPollInBackend,
+  stopScheduledPollInBackend,
   updatePollQuestionInBackend,
   updateScheduledPollInBackend,
 } from "./poll-store";
@@ -245,6 +264,7 @@ export type AvailableUserTest = {
   groupNames: string[];
   hasAttempt: boolean;
   id: string;
+  isLocked?: boolean;
   isSelfTest: boolean;
   participantGroupIds: string[];
   participantResult?: TestLeaderboardEntry;
@@ -280,6 +300,7 @@ type CreateScheduledPollStoreInput = {
   creatorIdentifier?: string | null;
   endsAt: string;
   generateQrCode: boolean;
+  manualStart?: boolean;
   openPollRequiresRegistration?: boolean;
   participantGroupIds: string[];
   participantType: PollParticipantType;
@@ -356,6 +377,7 @@ function buildScheduledPollRecords(
     creatorIdentifier: input.creatorIdentifier?.trim() || null,
     endsAt: cycle.endsAt,
     id: createEntityId("poll"),
+    ...(input.manualStart && !recurrenceFrequency ? { manualStart: true, startedAt: null } : {}),
     openPollRequiresRegistration: input.participantType === "open" ? Boolean(input.openPollRequiresRegistration) : false,
     participantGroupIds,
     participantType: input.participantType,
@@ -369,7 +391,7 @@ function buildScheduledPollRecords(
       ? `TRAPIT-POLL-${createEntityId("access").replace(/-/g, "").toUpperCase()}`
       : null,
     startsAt: cycle.startsAt,
-    status: resolveScheduledPollStatus(cycle),
+    status: resolveScheduledPollStatus({ ...cycle, ...(input.manualStart && !recurrenceFrequency ? { manualStart: true, startedAt: null } : {}) }),
     title,
     updatedAt: timestamp,
   }));
@@ -560,6 +582,7 @@ function normalizeState(parsed: Partial<TestingWorkspaceState>): TestingWorkspac
       ownerLabel: group.ownerLabel?.trim() || null,
       participantIds: dedupe(group.participantIds ?? []),
       paymentTrackingEnabled: Boolean(group.paymentTrackingEnabled),
+      paymentCommitment: normalizeGroupPaymentCommitment(group.paymentCommitment) || null,
       shareCode: group.shareCode?.trim() || `TRAPIT-GROUP-${createEntityId("access").replace(/-/g, "").toUpperCase()}`,
     })),
     participants: parsed.participants ?? [],
@@ -1248,6 +1271,89 @@ function syncQuestionPoolMemberships(
   });
 }
 
+function toSelectedIndexes(answer: AnswerValue | undefined | null): number[] | null {
+  if (typeof answer === "number") {
+    return [answer];
+  }
+
+  return Array.isArray(answer) && answer.length ? answer : null;
+}
+
+function countOptionSelections(question: PersistentQuestion, answers: Array<AnswerValue | undefined>) {
+  const counts = question.options.map(() => 0);
+
+  if (getQuestionType(question) === "ordering") {
+    return counts;
+  }
+
+  for (const answer of answers) {
+    for (const index of toSelectedIndexes(answer) ?? []) {
+      if (counts[index] !== undefined) {
+        counts[index] += 1;
+      }
+    }
+  }
+
+  return counts;
+}
+
+function questionKeyFields(draft: QuestionDraft) {
+  return {
+    correctOptionIndex: draft.correctOptionIndex,
+    correctOptionIndexes: draft.correctOptionIndexes,
+    questionType: draft.questionType,
+  };
+}
+
+function describeAnswerKey(question: Pick<PersistentQuestion, "correctOptionIndex" | "correctOptionIndexes" | "options" | "questionType">) {
+  const label = (index: number) => `${String.fromCharCode(65 + index)}. ${question.options[index] ?? ""}`;
+
+  return getQuestionType(question) === "ordering"
+    ? `Order: ${question.options.map((_, index) => label(index)).join(" → ")}`
+    : getCorrectOptionIndexes(question).map(label).join("; ");
+}
+
+// Regrades completed tests that use the question and logs the key change shown at the bottom of their results page.
+function recordAnswerKeyChange(
+  state: TestingWorkspaceState,
+  before: PersistentQuestion,
+  after: PersistentQuestion,
+  changedByLabel: string,
+) {
+  const previousKey = describeAnswerKey(before);
+  const newKey = describeAnswerKey(after);
+
+  if (previousKey === newKey) {
+    return;
+  }
+
+  const changedAt = new Date().toISOString();
+  const completedTestIds = hydrateScheduledTests(state)
+    .filter((test) => test.status === "completed" && test.questionIds.includes(after.id))
+    .map((test) => test.id);
+
+  for (const testId of completedTestIds) {
+    const storedTest = state.scheduledTests.find((entry) => entry.id === testId);
+
+    if (!storedTest) {
+      continue;
+    }
+
+    const change: AnswerKeyChange = {
+      changedAt,
+      changedByLabel,
+      id: createEntityId("key-change"),
+      newKey,
+      previousKey,
+      questionId: after.id,
+      questionPrompt: after.prompt,
+    };
+
+    storedTest.answerKeyChanges = [...(storedTest.answerKeyChanges ?? []), change];
+    rescoreAttemptsForScheduledTest(state, storedTest);
+  }
+}
+
 function getQuestionMap(state: TestingWorkspaceState) {
   return new Map(state.questions.map((question) => [question.id, question]));
 }
@@ -1424,25 +1530,8 @@ function ensureActorOwnsPollQuestion(
   return question;
 }
 
-function resolveScheduledPollStatus(
-  poll: Pick<ScheduledPoll, "endsAt" | "startsAt">,
-): ScheduledPoll["status"] {
-  const startsAtMs = new Date(poll.startsAt).getTime();
-  const endsAtMs = new Date(poll.endsAt).getTime();
-
-  if (startsAtMs > Date.now()) {
-    return "scheduled";
-  }
-
-  if (Date.now() >= endsAtMs) {
-    return "completed";
-  }
-
-  return "live";
-}
-
 function hydrateScheduledPolls(state: TestingWorkspaceState) {
-  return state.scheduledPolls.map((poll) => ({
+  return state.scheduledPolls.map(normalizeLegacyScheduledPoll).map((poll) => ({
     ...poll,
     status: resolveScheduledPollStatus(poll),
     totalResponses: state.pollAttempts.filter((attempt) => attempt.pollId === poll.id).length,
@@ -1869,12 +1958,13 @@ export async function updateQuestion(
   if (updates.draft) {
     const normalizedDraft = normalizeDraft(updates.draft);
     const timestamp = new Date().toISOString();
+    const previousQuestion = state.questions.find((question) => question.id === questionId);
 
     state.questions = state.questions.map((question) =>
       question.id === questionId
         ? {
             ...question,
-            correctOptionIndex: normalizedDraft.correctOptionIndex,
+            ...questionKeyFields(normalizedDraft),
             ...(normalizedDraft.imageDataUrl !== undefined ? { imageDataUrl: normalizedDraft.imageDataUrl } : {}),
             options: normalizedDraft.options,
             prompt: normalizedDraft.prompt,
@@ -1882,6 +1972,12 @@ export async function updateQuestion(
           }
         : question,
     );
+
+    const nextQuestion = state.questions.find((question) => question.id === questionId);
+
+    if (previousQuestion && nextQuestion) {
+      recordAnswerKeyChange(state, previousQuestion, nextQuestion, actorIdentifier ?? "Question pool creator");
+    }
   }
 
   if (updates.poolIds) {
@@ -1959,6 +2055,8 @@ export async function updateQuestionsBulk(
     normalizedUpdates.set(item.questionId, normalizeDraft(item.draft));
   }
 
+  const previousQuestions = new Map(state.questions.map((question) => [question.id, question]));
+
   state.questions = state.questions.map((question) => {
     const nextDraft = normalizedUpdates.get(question.id);
     if (!nextDraft) {
@@ -1967,13 +2065,22 @@ export async function updateQuestionsBulk(
 
     return {
       ...question,
-      correctOptionIndex: nextDraft.correctOptionIndex,
+      ...questionKeyFields(nextDraft),
       ...(nextDraft.imageDataUrl !== undefined ? { imageDataUrl: nextDraft.imageDataUrl } : {}),
       options: nextDraft.options,
       prompt: nextDraft.prompt,
       updatedAt: timestamp,
     };
   });
+
+  for (const questionId of normalizedUpdates.keys()) {
+    const previousQuestion = previousQuestions.get(questionId);
+    const nextQuestion = state.questions.find((question) => question.id === questionId);
+
+    if (previousQuestion && nextQuestion) {
+      recordAnswerKeyChange(state, previousQuestion, nextQuestion, actorIdentifier ?? "Question pool creator");
+    }
+  }
 
   await writeStore(state);
   return hydrateQuestionTagState(state, filterQuestionsForActor(state.questions, actorId, state.pools, actorIdentifier));
@@ -2445,6 +2552,60 @@ async function updateScheduledPollWithoutNotifications(input: CreateScheduledPol
   await writeStore(state);
 
   return filterScheduledPollsForActor(hydrateScheduledPolls(state), input.createdBy);
+}
+
+export async function startScheduledPoll(input: { actorId: string | null; pollId: string }) {
+  const apply = (poll: ScheduledPoll) => ({ ...buildPollStartUpdate(poll), updatedAt: new Date().toISOString() });
+
+  if (isDynamoDbPollStoreEnabled()) {
+    return withPollStoreFallback(
+      () => startScheduledPollInBackend(input),
+      async () => {
+        const state = await readStore();
+        const poll = ensureActorOwnsScheduledPoll(state, input.pollId, input.actorId);
+        const started = apply(poll);
+        state.scheduledPolls = state.scheduledPolls.map((entry) => (entry.id === poll.id ? { ...entry, ...started } : entry));
+        await writeStore(state);
+        return filterScheduledPollsForActor(hydrateScheduledPolls(state), input.actorId);
+      },
+    );
+  }
+
+  const state = await readStore();
+  const poll = ensureActorOwnsScheduledPoll(state, input.pollId, input.actorId);
+  const started = apply(poll);
+  state.scheduledPolls = state.scheduledPolls.map((entry) => (entry.id === poll.id ? { ...entry, ...started } : entry));
+  await writeStore(state);
+
+  return filterScheduledPollsForActor(hydrateScheduledPolls(state), input.actorId);
+}
+
+export async function stopScheduledPoll(input: { actorId: string | null; pollId: string }) {
+  if (isDynamoDbPollStoreEnabled()) {
+    return withPollStoreFallback(
+      () => stopScheduledPollInBackend(input),
+      async () => stopScheduledPollInFile(input),
+    );
+  }
+
+  return stopScheduledPollInFile(input);
+}
+
+async function stopScheduledPollInFile(input: { actorId: string | null; pollId: string }) {
+  const state = await readStore();
+  const poll = ensureActorOwnsScheduledPoll(state, input.pollId, input.actorId);
+  const { removeIds, updates } = planPollStop(hydrateScheduledPolls(state), poll);
+  const updatesById = new Map(updates.map((entry) => [entry.id, entry]));
+
+  state.scheduledPolls = state.scheduledPolls
+    .filter((entry) => !removeIds.includes(entry.id))
+    .map((entry) => {
+      const update = updatesById.get(entry.id);
+      return update ? { ...entry, endsAt: update.endsAt, stoppedAt: update.stoppedAt, updatedAt: update.updatedAt } : entry;
+    });
+  await writeStore(state);
+
+  return filterScheduledPollsForActor(hydrateScheduledPolls(state), input.actorId);
 }
 
 export async function listPools() {
@@ -3186,6 +3347,7 @@ export async function toggleGroupPaymentTracking(input: {
   linkedPayoutAccountId?: string | null;
   monthlyPaymentAmountInr?: number | null;
   ownerIdentifier: string;
+  paymentCommitment?: string | null;
 }) {
   const state = await readStore();
   reconcileGroupMemberships(state);
@@ -3212,6 +3374,15 @@ export async function toggleGroupPaymentTracking(input: {
     throw new Error("Enter a valid monthly payment amount in INR.");
   }
 
+  const rawCommitment = typeof input.paymentCommitment === "string" ? input.paymentCommitment.replace(/\s+/g, " ").trim() : null;
+  if (rawCommitment !== null && rawCommitment.length > GROUP_PAYMENT_COMMITMENT_MAX_LENGTH) {
+    throw new Error(`The payment commitment must be at most ${GROUP_PAYMENT_COMMITMENT_MAX_LENGTH} characters.`);
+  }
+  const nextCommitment = rawCommitment !== null ? rawCommitment : (group.paymentCommitment ?? "");
+  if (nextEnabled && !nextCommitment) {
+    throw new Error("Explain why you are asking for payment before enabling it (up to 100 characters).");
+  }
+
   const nextLinkedPayoutAccountId = nextEnabled
     ? (input.linkedPayoutAccountId?.trim() || group.linkedPayoutAccountId?.trim() || null)
     : (group.linkedPayoutAccountId ?? null);
@@ -3223,6 +3394,7 @@ export async function toggleGroupPaymentTracking(input: {
           ...entry,
           linkedPayoutAccountId: nextLinkedPayoutAccountId,
           monthlyPaymentAmountInr: nextAmount,
+          paymentCommitment: nextCommitment || null,
           paymentTrackingEnabled: nextEnabled,
           updatedAt: timestamp,
         }
@@ -3288,6 +3460,7 @@ export async function recordGroupMonthlyPayment(input: {
   amountInr: number;
   autopayMonths?: number;
   autopaySubscriptionId?: string | null;
+  commitmentText?: string | null;
   groupId: string;
   memberIdentifier: string;
   membershipId?: string | null;
@@ -3326,7 +3499,9 @@ export async function recordGroupMonthlyPayment(input: {
     if (matched) return record;
     const isTarget = input.membershipId
       ? record.id === input.membershipId
-      : record.groupId === group.id && identifiersMatch(record.userIdentifier, input.memberIdentifier);
+      : record.groupId === group.id
+        && (record.status === "member" || record.status === "creator")
+        && identifiersMatch(record.userIdentifier, input.memberIdentifier);
     if (!isTarget) return record;
     matched = true;
 
@@ -3343,9 +3518,14 @@ export async function recordGroupMonthlyPayment(input: {
     for (const key of monthsToRecord) {
       nextPayments[key] = {
         amountInr: perMonthFeeInr,
+        commitmentText: input.commitmentText?.trim() || null,
+        estimatedSettlementAt: estimateGroupPaymentSettlementAt(paidAt),
         orderId: input.orderId?.trim() || null,
         paidAt,
         paymentId: input.paymentId?.trim() || null,
+        settledAt: null,
+        settlementStatus: "processing",
+        transactionId: input.paymentId?.trim() || null,
       };
     }
 
@@ -3369,6 +3549,186 @@ export async function recordGroupMonthlyPayment(input: {
 
   await writeStore(state);
   return state.groupMemberships;
+}
+
+export async function applyGroupPaymentSettlementUpdate(input: {
+  estimatedSettlementAt?: string | null;
+  orderId?: string | null;
+  paymentId?: string | null;
+  settled?: boolean;
+  settledAt?: string | null;
+  settlementId?: string | null;
+  transferId?: string | null;
+}) {
+  const orderId = input.orderId?.trim() || null;
+  const paymentId = input.paymentId?.trim() || null;
+
+  if (!orderId && !paymentId) {
+    return { newlySettled: [], updatedCount: 0 };
+  }
+
+  const state = await readStore();
+  let updatedCount = 0;
+  const newlySettled = new Map<string, {
+    amountInr: number;
+    groupName: string;
+    memberIdentifier: string;
+    memberLabel: string;
+    transactionId: string | null;
+  }>();
+
+  state.groupMemberships = (state.groupMemberships ?? []).map((record) => {
+    const payments = record.paymentsByMonthKey ?? {};
+    let didChange = false;
+    const nextPayments: typeof payments = {};
+
+    for (const [monthKey, payment] of Object.entries(payments)) {
+      const isMatch = (orderId && payment.orderId === orderId) || (paymentId && payment.paymentId === paymentId);
+
+      if (!isMatch) {
+        nextPayments[monthKey] = payment;
+        continue;
+      }
+
+      const alreadySettled = payment.settlementStatus === undefined || payment.settlementStatus === "settled";
+      const nextPayment = { ...payment };
+
+      if (input.transferId && !nextPayment.transferId) {
+        nextPayment.transferId = input.transferId;
+      }
+      if (input.estimatedSettlementAt && !alreadySettled) {
+        nextPayment.estimatedSettlementAt = input.estimatedSettlementAt;
+      }
+      if (input.settled && !alreadySettled) {
+        nextPayment.settlementStatus = "settled";
+        nextPayment.settledAt = input.settledAt ?? new Date().toISOString();
+        nextPayment.settlementId = input.settlementId ?? nextPayment.settlementId ?? null;
+
+        const noticeKey = `${record.id}:${payment.orderId ?? payment.paymentId ?? monthKey}`;
+        const existing = newlySettled.get(noticeKey);
+        newlySettled.set(noticeKey, {
+          amountInr: (existing?.amountInr ?? 0) + payment.amountInr,
+          groupName: record.groupName,
+          memberIdentifier: record.userIdentifier,
+          memberLabel: record.userLabel,
+          transactionId: payment.transactionId ?? payment.paymentId ?? null,
+        });
+      }
+
+      if (!isDeepStrictEqual(nextPayment, payment)) {
+        didChange = true;
+        updatedCount += 1;
+      }
+      nextPayments[monthKey] = nextPayment;
+    }
+
+    return didChange ? { ...record, paymentsByMonthKey: nextPayments } : record;
+  });
+
+  if (updatedCount > 0) {
+    await writeStore(state);
+  }
+
+  return { newlySettled: Array.from(newlySettled.values()), updatedCount };
+}
+
+export async function listProcessingGroupPaymentTransfers() {
+  const state = await readStoreSnapshot();
+  const transfers = new Map<string, { orderId: string | null; paymentId: string | null; transferId: string }>();
+
+  for (const record of state.groupMemberships ?? []) {
+    for (const payment of Object.values(record.paymentsByMonthKey ?? {})) {
+      if (payment.settlementStatus === "processing" && payment.transferId) {
+        transfers.set(payment.transferId, {
+          orderId: payment.orderId ?? null,
+          paymentId: payment.paymentId ?? null,
+          transferId: payment.transferId,
+        });
+      }
+    }
+  }
+
+  return Array.from(transfers.values());
+}
+
+export function describeGroupPayment(group: ParticipantGroup) {
+  const isPaid = Boolean(group.paymentTrackingEnabled && (group.monthlyPaymentAmountInr ?? 0) > 0);
+
+  return {
+    commitmentText: isPaid ? group.paymentCommitment?.trim() || GROUP_PAYMENT_DEFAULT_COMMITMENT : null,
+    isPaid,
+    monthlyAmountInr: isPaid ? group.monthlyPaymentAmountInr ?? null : null,
+  };
+}
+
+export async function getPaidGroupForJoin(groupId: string, memberIdentifier: string) {
+  const state = await readStore();
+  reconcileGroupMemberships(state);
+  const group = state.participantGroups.find((entry) => entry.id === groupId);
+
+  if (!group || !group.paymentTrackingEnabled || !group.monthlyPaymentAmountInr || group.monthlyPaymentAmountInr <= 0) {
+    throw new Error("This group does not take payments.");
+  }
+
+  const records = (state.groupMemberships ?? []).filter(
+    (record) => record.groupId === group.id && identifiersMatch(record.userIdentifier, memberIdentifier),
+  );
+
+  if (records.some((record) => record.status === "member" || record.status === "creator")) {
+    throw new Error("You are already part of this group.");
+  }
+
+  if (records.some((record) => record.status === "removed" || record.status === "rejected")) {
+    throw new Error("The group creator has to approve your access before you can pay.");
+  }
+
+  return group;
+}
+
+export function getGroupPaymentMonthKeys(count: number, now = new Date()) {
+  const shifted = new Date(now.getTime() + (5 * 60 + 30) * 60 * 1000);
+  const keys: string[] = [];
+
+  for (let offset = 0; offset < count; offset += 1) {
+    const month = new Date(Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth() + offset, 1));
+    keys.push(`${month.getUTCFullYear()}-${String(month.getUTCMonth() + 1).padStart(2, "0")}`);
+  }
+
+  return keys;
+}
+
+export async function joinPaidGroupAfterPayment(input: {
+  autopaySubscriptionId?: string | null;
+  commitmentText?: string | null;
+  groupId: string;
+  memberIdentifier: string;
+  memberLabel: string;
+  monthKeys: string[];
+  orderId: string;
+  paymentId: string;
+}) {
+  const state = await readStore();
+  const normalizedIdentifier = normalizeParticipantIdentifier(input.memberIdentifier);
+
+  await addParticipantToGroup(state, {
+    groupId: input.groupId,
+    participantIdentifier: normalizedIdentifier,
+    participantLabel: input.memberLabel,
+  });
+  await writeStore(state);
+
+  return recordGroupMonthlyPayment({
+    amountInr: 0,
+    autopayMonths: 6,
+    autopaySubscriptionId: input.autopaySubscriptionId ?? null,
+    commitmentText: input.commitmentText ?? null,
+    groupId: input.groupId,
+    memberIdentifier: normalizedIdentifier,
+    monthKey: input.monthKeys[0],
+    monthKeys: input.monthKeys,
+    orderId: input.orderId,
+    paymentId: input.paymentId,
+  });
 }
 
 export async function toggleGroupMemberAdmin(input: {
@@ -3820,6 +4180,7 @@ export async function getParticipantGroupInviteByShareCode(
       inviteJoinMode: "approval-required" as const,
       name: group.name,
       ownerIdentifier: group.ownerIdentifier,
+      payment: describeGroupPayment(group),
       shareCode: group.shareCode,
     },
     introducedByAdminIdentifier: matchedAdminIdentifier,
@@ -4144,6 +4505,8 @@ async function createScheduledTestWithoutNotifications(input: {
   let whatsappRecipients: Array<{ name: string; phone: string }> = [];
   let createdScheduledTest: ScheduledTest | null = null;
   let groupNamesLabel = "Group";
+  let groupLinkLabel: string | null = null;
+  let testLinkLabel: string | null = null;
   let creatorNameLabel = "Test Creator";
   let creatorNumberLabel = input.actorIdentifier?.trim() || "—";
 
@@ -4239,15 +4602,19 @@ async function createScheduledTestWithoutNotifications(input: {
     || scheduledTest.creatorIdentifier
     || "Test Creator";
   creatorNumberLabel = scheduledTest.creatorIdentifier || "—";
+  groupLinkLabel = buildGroupLink(state.participantGroups.find((group) => participantGroupIds.includes(group.id)));
 
   if (input.sendWhatsAppNotification && (kind === "instant" || shouldSendImmediateStandardReminder)) {
-    whatsappRecipients = resolvedParticipantIdentifiers.map((identifier) => {
-      const profile = state.participants.find((entry) => identifiersMatch(entry.identifier, identifier));
-      return {
-        name: profile?.label?.trim() || identifier,
-        phone: identifier,
-      };
-    });
+    // The creator already knows about their own test.
+    whatsappRecipients = resolvedParticipantIdentifiers
+      .filter((identifier) => !scheduledTest.creatorIdentifier || !identifiersMatch(identifier, scheduledTest.creatorIdentifier))
+      .map((identifier) => {
+        const profile = state.participants.find((entry) => identifiersMatch(entry.identifier, identifier));
+        return {
+          name: profile?.label?.trim() || identifier,
+          phone: identifier,
+        };
+      });
   }
 
   state.scheduledTests = [scheduledTest, ...state.scheduledTests];
@@ -4257,24 +4624,29 @@ async function createScheduledTestWithoutNotifications(input: {
 
   if (input.sendWhatsAppNotification && createdScheduledTest && whatsappRecipients.length > 0) {
     const testRecord = createdScheduledTest as ScheduledTest;
+    testLinkLabel = buildTestLink(testRecord);
     void Promise.allSettled(
       whatsappRecipients.map((recipient) =>
         testRecord.assessmentKind === "instant"
           ? sendInstantTestScheduledWhatsAppNotification({
+              groupLink: groupLinkLabel,
               participantName: recipient.name,
               participantPhone: recipient.phone,
               testCreatorName: creatorNameLabel,
               testCreatorNumber: creatorNumberLabel,
               testGroup: groupNamesLabel,
+              testLink: testLinkLabel,
               testName: testRecord.title,
             })
           : sendStandardTestScheduledWhatsAppNotification({
+              groupLink: groupLinkLabel,
               participantName: recipient.name,
               participantPhone: recipient.phone,
               startsAt: testRecord.startsAt,
               testCreatorName: creatorNameLabel,
               testCreatorNumber: creatorNumberLabel,
               testGroup: groupNamesLabel,
+              testLink: testLinkLabel,
               testName: testRecord.title,
             }),
       ),
@@ -4506,6 +4878,7 @@ function canParticipantAccessGroupIds(
   state: TestingWorkspaceState,
   groupIds: string[],
   normalizedIdentifier: string,
+  monthKey = getCurrentIstMonthKey(),
 ) {
   if (!groupIds.length) return true;
   const participantProfileIds = state.participants
@@ -4523,7 +4896,17 @@ function canParticipantAccessGroupIds(
     );
     return !anyPaidGroupInList;
   }
-  return matchingGroups.some((group) => isGroupMemberEligibleForPaidGroupAccess(state, group, normalizedIdentifier));
+  return matchingGroups.some((group) => isGroupMemberEligibleForPaidGroupAccess(state, group, normalizedIdentifier, monthKey));
+}
+
+// A member who has not paid for the month a test starts in still sees the test, but locked.
+function isTestLockedByPayment(state: TestingWorkspaceState, test: ScheduledTest, normalizedIdentifier: string) {
+  if (!test.participantGroupIds.length) return false;
+  if (test.creatorIdentifier && identifiersMatch(test.creatorIdentifier, normalizedIdentifier)) return false;
+  if (state.attempts.some((attempt) => attempt.testId === test.id && identifiersMatch(attempt.userId, normalizedIdentifier))) return false;
+  if ((test.participantSessions ?? []).some((entry) => identifiersMatch(entry.identifier, normalizedIdentifier))) return false;
+
+  return !canParticipantAccessGroupIds(state, test.participantGroupIds, normalizedIdentifier, getCurrentIstMonthKey(new Date(test.startsAt)));
 }
 
 export async function listAvailableTestsForParticipant(
@@ -4544,7 +4927,7 @@ export async function listAvailableTestsForParticipant(
       (attempt) => attempt.testId === scheduledTest.id && identifiersMatch(attempt.userId, normalizedIdentifier),
     );
     if (hasSubmittedAttempt) return true;
-    return canParticipantAccessGroupIds(state, scheduledTest.participantGroupIds, normalizedIdentifier);
+    return true;
   });
   const completedScheduledTests = scheduledTests.filter((scheduledTest) => scheduledTest.status === "completed");
   const completedScheduledTestIds = new Set(completedScheduledTests.map((scheduledTest) => scheduledTest.id));
@@ -4589,6 +4972,7 @@ export async function listAvailableTestsForParticipant(
         attempt.testId === scheduledTest.id && identifiersMatch(attempt.userId, normalizedIdentifier),
     ),
     id: scheduledTest.id,
+    isLocked: isTestLockedByPayment(state, scheduledTest, normalizedIdentifier),
     isSelfTest: scheduledTest.participantGroupIds.length === 0
       && scheduledTest.resolvedParticipantIdentifiers.length === 1
       && identifiersMatch(scheduledTest.resolvedParticipantIdentifiers[0], normalizedIdentifier),
@@ -4675,10 +5059,7 @@ export async function listAvailablePollsForParticipant(identifier: string): Prom
     .map((participant) => participant.id);
   const participantGroupIds = new Set(
     state.participantGroups
-      .filter((group) =>
-        group.participantIds.some((participantId) => participantProfileIds.includes(participantId))
-        && isGroupMemberEligibleForPaidGroupAccess(state, group, normalizedIdentifier),
-      )
+      .filter((group) => group.participantIds.some((participantId) => participantProfileIds.includes(participantId)))
       .map((group) => group.id),
   );
   const respondedPollIds = new Set(
@@ -4709,13 +5090,22 @@ export async function listAvailablePollsForParticipant(identifier: string): Prom
 
       return poll.participantType === "open" && respondedPollIds.has(poll.id);
     })
-    .map((poll) => ({
-      ...poll,
-      groupNames: poll.participantGroupIds.map(
-        (groupId) => state.participantGroups.find((group) => group.id === groupId)?.name ?? "Unknown group",
-      ),
-      hasSubmitted: respondedPollIds.has(poll.id),
-    }))
+    .map((poll) => {
+      const hasSubmitted = respondedPollIds.has(poll.id);
+      const isCreator = Boolean(poll.creatorIdentifier && identifiersMatch(poll.creatorIdentifier, normalizedIdentifier));
+      const unlockedGroupIds = getParticipantGroupIdsForIdentifier(state, normalizedIdentifier, getCurrentIstMonthKey(new Date(poll.startsAt)));
+
+      return {
+        ...poll,
+        groupNames: poll.participantGroupIds.map(
+          (groupId) => state.participantGroups.find((group) => group.id === groupId)?.name ?? "Unknown group",
+        ),
+        hasSubmitted,
+        isLocked: !hasSubmitted && !isCreator
+          && poll.participantGroupIds.length > 0
+          && !poll.participantGroupIds.some((groupId) => unlockedGroupIds.has(groupId)),
+      };
+    })
     .sort((leftPoll, rightPoll) => {
       const priorityDifference =
         pollStatusPriority[leftPoll.status] - pollStatusPriority[rightPoll.status];
@@ -4728,7 +5118,7 @@ export async function listAvailablePollsForParticipant(identifier: string): Prom
     });
 }
 
-function getParticipantGroupIdsForIdentifier(state: TestingWorkspaceState, normalizedIdentifier: string) {
+function getParticipantGroupIdsForIdentifier(state: TestingWorkspaceState, normalizedIdentifier: string, monthKey = getCurrentIstMonthKey()) {
   const participantProfileIds = state.participants
     .filter((participant) => identifiersMatch(participant.identifier, normalizedIdentifier))
     .map((participant) => participant.id);
@@ -4737,7 +5127,7 @@ function getParticipantGroupIdsForIdentifier(state: TestingWorkspaceState, norma
     state.participantGroups
       .filter((group) =>
         group.participantIds.some((participantId) => participantProfileIds.includes(participantId))
-        && isGroupMemberEligibleForPaidGroupAccess(state, group, normalizedIdentifier),
+        && isGroupMemberEligibleForPaidGroupAccess(state, group, normalizedIdentifier, monthKey),
       )
       .map((group) => group.id),
   );
@@ -4752,7 +5142,7 @@ function canAccessGroupSharedPoll(
     return true;
   }
 
-  const participantGroupIds = getParticipantGroupIdsForIdentifier(state, normalizedIdentifier);
+  const participantGroupIds = getParticipantGroupIdsForIdentifier(state, normalizedIdentifier, getCurrentIstMonthKey(new Date(poll.startsAt)));
 
   return poll.participantGroupIds.some((groupId) => participantGroupIds.has(groupId));
 }
@@ -4830,6 +5220,7 @@ function getPublicPollAccess(
       inviteJoinMode: group.inviteJoinMode,
       name: group.name,
       ownerIdentifier: group.ownerIdentifier,
+      payment: describeGroupPayment(group),
       shareCode: group.shareCode,
     },
     isGroupMember,
@@ -5515,7 +5906,7 @@ function findVersionedTest(state: TestingWorkspaceState, testId: string) {
 function canAccessTest(state: TestingWorkspaceState, test: ScheduledTest, identifier: string) {
   return Boolean(test.creatorIdentifier && identifiersMatch(test.creatorIdentifier, identifier))
     || (test.participantSessions ?? []).some((entry) => identifiersMatch(entry.identifier, identifier))
-    || resolveParticipantIdentifiers(state, [], test.participantGroupIds).some((entry) => identifiersMatch(entry, identifier));
+    || resolveParticipantIdentifiers(state, [], test.participantGroupIds).some((entry) => identifiersMatch(entry, identifier) && !isTestLockedByPayment(state, test, normalizeParticipantIdentifier(identifier)));
 }
 
 function finalizeTestSession(state: TestingWorkspaceState, test: ScheduledTest, session: NonNullable<ScheduledTest["participantSessions"]>[number], completedAt: string) {
@@ -5594,8 +5985,8 @@ function buildLiveInstantLeaderboard(state: TestingWorkspaceState, test: Schedul
   const sessions = test.participantSessions ?? [];
   const startMs = Date.parse(test.startsAt);
   const scoredSessions = sessions.map((session) => {
-    const answeredQuestions = questions.filter((q) => typeof session.answers[q.id] === "number");
-    const correctCount = answeredQuestions.filter((q) => session.answers[q.id] === q.correctOptionIndex).length;
+    const answeredQuestions = questions.filter((q) => isAnswerProvided(session.answers[q.id]));
+    const correctCount = answeredQuestions.filter((q) => isAnswerCorrect(q, session.answers[q.id])).length;
     const incorrectCount = answeredQuestions.length - correctCount;
     const unansweredCount = session.submittedAt ? Math.max(0, questions.length - answeredQuestions.length) : 0;
     const penaltyCount = incorrectCount + unansweredCount;
@@ -5669,7 +6060,14 @@ function testSessionPayload(state: TestingWorkspaceState, test: ScheduledTest, i
       questions: canReadQuestions
         ? test.questionIds.map((id) => state.questions.find((question) => question.id === id))
           .filter((question): question is PersistentQuestion => Boolean(question))
-          .map(({ id, prompt, options, imageDataUrl }) => ({ id, prompt, options, ...(imageDataUrl ? { imageDataUrl } : {}) }))
+          .map(({ id, prompt, options, imageDataUrl, correctOptionIndex, correctOptionIndexes, questionType }) => ({
+            id,
+            prompt,
+            options,
+            ...(imageDataUrl ? { imageDataUrl } : {}),
+            questionType: getQuestionType({ questionType }),
+            allowsMultiple: allowsMultipleAnswers({ correctOptionIndex, correctOptionIndexes, options, questionType }),
+          }))
         : [],
     },
     session,
@@ -5700,7 +6098,7 @@ export async function saveTestParticipantSession(input: {
   testId: string;
   identifier: string;
   participantName?: string;
-  answers?: Record<string, number | undefined>;
+  answers?: Record<string, AnswerValue | undefined>;
   elapsedMs?: number;
   revision?: number;
 }) {
@@ -5734,7 +6132,7 @@ export async function saveTestParticipantSession(input: {
       if (!Number.isSafeInteger(input.revision) || (input.revision ?? 0) < 1) throw new Error("A valid answer revision is required.");
       for (const [id, answer] of Object.entries(input.answers)) {
         const question = state.questions.find((entry) => entry.id === id && test.questionIds.includes(id));
-        if (!question || (answer !== undefined && (!Number.isInteger(answer) || answer < 0 || answer >= question.options.length))) {
+        if (!question || (answer !== undefined && !isAnswerValidForQuestion(question, answer))) {
           throw new Error("An answer references an invalid question or option.");
         }
       }
@@ -5917,14 +6315,17 @@ export async function getUserTestReview(testId: string, identifier: string) {
   return {
     review: orderedQuestions.map((question) => ({
         correctOptionIndex: question.correctOptionIndex,
+        correctOptionIndexes: getCorrectOptionIndexes(question),
         options: question.options,
         prompt: question.prompt,
         questionId: question.id,
+        questionType: getQuestionType(question),
         reportCount: getQuestionReportsForTest(state, testId).filter((report) => report.questionId === question.id).length,
         reportedByCurrentUser: getQuestionReportsForTest(state, testId).some(
           (report) => report.questionId === question.id && identifiersMatch(report.reporterIdentifier, normalizedIdentifier),
         ),
-        selectedOptionIndex: attempt?.answers[question.id],
+        selectedOptionIndex: typeof attempt?.answers[question.id] === "number" ? attempt?.answers[question.id] as number : undefined,
+        selectedOptionIndexes: toSelectedIndexes(attempt?.answers[question.id]),
       })),
     canReport: Boolean(attempt) && getCompletedTestReviewWindow(scheduledTest).isOpen,
     reviewWindowClosesAt: getCompletedTestReviewWindow(scheduledTest).closesAt,
@@ -6228,9 +6629,15 @@ export async function getScheduledTestInviteByShareCode(
       ) ?? null
     : null;
 
+  const hasAttempt = Boolean(normalizedViewerIdentifier)
+    && state.attempts.some(
+      (attempt) => attempt.testId === scheduledTest.id && identifiersMatch(attempt.userId, normalizedViewerIdentifier!),
+    );
+
   return {
     access: {
       canRequestAccess: Boolean(normalizedViewerIdentifier) && !isGroupMember && latestRequest?.status !== "pending",
+      hasAttempt,
       isGroupMember,
       requestStatus: isGroupMember ? "accepted" : latestRequest?.status ?? null,
     },
@@ -6240,6 +6647,7 @@ export async function getScheduledTestInviteByShareCode(
       inviteJoinMode: group.inviteJoinMode,
       name: group.name,
       ownerIdentifier: group.ownerIdentifier,
+      payment: describeGroupPayment(group),
     },
     test: {
       durationMinutes: scheduledTest.durationMinutes,
@@ -6252,6 +6660,57 @@ export async function getScheduledTestInviteByShareCode(
       title: scheduledTest.title,
     },
   };
+}
+
+export async function searchUpcomingTestsForUser(query: string, viewerIdentifier: string) {
+  const term = query.trim().toLowerCase();
+
+  if (term.length < 2) {
+    return [];
+  }
+
+  const state = await readStoreSnapshot();
+  const viewer = normalizeParticipantIdentifier(viewerIdentifier);
+  const participantMap = getParticipantMap(state);
+
+  return hydrateScheduledTests(state)
+    .filter((test) =>
+      test.status === "scheduled"
+      && test.assessmentKind !== "instant"
+      && Boolean(test.shareCode)
+      && test.participantGroupIds.length === 1
+      && test.title.toLowerCase().includes(term),
+    )
+    .flatMap((test) => {
+      const group = state.participantGroups.find((entry) => entry.id === test.participantGroupIds[0]);
+
+      if (!group) {
+        return [];
+      }
+
+      const isMemberOrOwner = group.participantIds.some((participantId) => {
+        const participant = participantMap.get(participantId);
+
+        return participant ? identifiersMatch(participant.identifier, viewer) : false;
+      }) || Boolean(group.ownerIdentifier && identifiersMatch(group.ownerIdentifier, viewer));
+
+      if (isMemberOrOwner) {
+        return [];
+      }
+
+      return [{
+        durationMinutes: test.durationMinutes,
+        groupName: group.name,
+        isPaidGroup: Boolean(group.paymentTrackingEnabled && (group.monthlyPaymentAmountInr ?? 0) > 0),
+        monthlyPaymentAmountInr: group.paymentTrackingEnabled ? group.monthlyPaymentAmountInr ?? null : null,
+        shareCode: test.shareCode as string,
+        startsAt: test.startsAt,
+        testId: test.id,
+        title: test.title,
+      }];
+    })
+    .sort((left, right) => left.startsAt.localeCompare(right.startsAt))
+    .slice(0, 20);
 }
 
 async function addParticipantToGroup(state: TestingWorkspaceState, input: {
@@ -6360,28 +6819,18 @@ export async function getAdminTestReview(testId: string, actorId: string | null 
       .map((questionId) => questionMap.get(questionId))
       .filter((question): question is PersistentQuestion => Boolean(question))
       .map((question) => {
-        const optionSelectionCounts = question.options.map(() => 0);
-
-        for (const attempt of attempts) {
-          const answerIndex = attempt.answers[question.id];
-
-          if (
-            typeof answerIndex === "number" &&
-            answerIndex >= 0 &&
-            answerIndex < optionSelectionCounts.length
-          ) {
-            optionSelectionCounts[answerIndex] += 1;
-          }
-        }
+        const optionSelectionCounts = countOptionSelections(question, attempts.map((attempt) => attempt.answers[question.id]));
 
         return {
           correctOptionIndex: question.correctOptionIndex,
+          correctOptionIndexes: getCorrectOptionIndexes(question),
           optionSelectionCounts,
           options: question.options,
           prompt: question.prompt,
           questionId: question.id,
+          questionType: getQuestionType(question),
           reports: reports.filter((report) => report.questionId === question.id),
-          totalResponses: optionSelectionCounts.reduce((total, count) => total + count, 0),
+          totalResponses: attempts.filter((attempt) => isAnswerProvided(attempt.answers[question.id])).length,
         };
       }),
     canEditQuestions: reviewWindow.isOpen,
@@ -6473,6 +6922,7 @@ export async function getTestResults(input: {
           ? rawManualName
           : (profileLabel || formatPhoneNumberForDisplay(rawManualName) || "—");
         const selectedOptionByQuestionId: Record<string, number | null> = {};
+        const selectedOptionsByQuestionId: Record<string, number[] | null> = {};
         const marksByQuestionId: Record<string, number> = {};
 
         for (const questionId of scheduledTest.questionIds) {
@@ -6480,7 +6930,8 @@ export async function getTestResults(input: {
           if (!question) continue;
           const selected = entryAttempt?.answers[question.id] ?? null;
           selectedOptionByQuestionId[question.id] = typeof selected === "number" ? selected : null;
-          marksByQuestionId[question.id] = selected === question.correctOptionIndex ? correctMarks : -1;
+          selectedOptionsByQuestionId[question.id] = toSelectedIndexes(selected);
+          marksByQuestionId[question.id] = isAnswerCorrect(question, selected) ? correctMarks : -1;
         }
 
         return {
@@ -6490,11 +6941,13 @@ export async function getTestResults(input: {
           participantName: resolvedName,
           rank: entry.rank,
           selectedOptionByQuestionId,
+          selectedOptionsByQuestionId,
         };
       })
     : undefined;
 
   return {
+    answerKeyChanges: scheduledTest.answerKeyChanges ?? [],
     assessmentKind,
     branding: scheduledTest.branding ?? null,
     correctMarks,
@@ -6537,32 +6990,27 @@ export async function getTestResults(input: {
       .map((questionId) => questionMap.get(questionId))
       .filter((question): question is PersistentQuestion => Boolean(question))
       .map((question) => {
-        const optionSelectionCounts = question.options.map(() => 0);
-
-        for (const attempt of attempts) {
-          const selectedOptionIndex = attempt.answers[question.id];
-
-          if (typeof selectedOptionIndex === "number" && optionSelectionCounts[selectedOptionIndex] !== undefined) {
-            optionSelectionCounts[selectedOptionIndex] += 1;
-          }
-        }
-
-        const selectedOptionIndex = hasParticipantScope ? participantAttempt?.answers[question.id] ?? null : null;
+        const optionSelectionCounts = countOptionSelections(question, attempts.map((attempt) => attempt.answers[question.id]));
+        const participantAnswer = hasParticipantScope ? participantAttempt?.answers[question.id] ?? null : null;
+        const selectedOptionIndex = typeof participantAnswer === "number" ? participantAnswer : null;
         const questionMarks = hasParticipantScope
-          ? selectedOptionIndex === question.correctOptionIndex
+          ? isAnswerCorrect(question, participantAnswer)
             ? correctMarks
             : -1
           : null;
 
         return {
           correctOptionIndex: question.correctOptionIndex,
+          correctOptionIndexes: getCorrectOptionIndexes(question),
           ...(question.imageDataUrl ? { imageDataUrl: question.imageDataUrl } : {}),
           marks: questionMarks,
           optionSelectionCounts,
           options: question.options,
           prompt: question.prompt,
           questionId: question.id,
+          questionType: getQuestionType(question),
           selectedOptionIndex,
+          selectedOptionIndexes: toSelectedIndexes(participantAnswer),
         };
       }),
     summary: {
@@ -6581,10 +7029,13 @@ export async function getTestResults(input: {
 
 export async function updateCompletedTestQuestion(input: {
   actorId: string | null;
+  changedByLabel?: string;
   correctOptionIndex: number;
+  correctOptionIndexes?: number[];
   options: string[];
   prompt: string;
   questionId: string;
+  questionType?: "objective" | "ordering";
   testId: string;
 }) {
   const state = await readStore();
@@ -6602,8 +7053,10 @@ export async function updateCompletedTestQuestion(input: {
 
   const normalizedDraft = normalizeDraft({
     correctOptionIndex: input.correctOptionIndex,
+    correctOptionIndexes: input.correctOptionIndexes,
     options: input.options,
     prompt: input.prompt,
+    questionType: input.questionType,
   });
   const validationError = validateQuestionDraft(normalizedDraft);
 
@@ -6612,6 +7065,7 @@ export async function updateCompletedTestQuestion(input: {
   }
 
   const timestamp = new Date().toISOString();
+  const previousQuestion = state.questions.find((question) => question.id === input.questionId);
   let didUpdateQuestion = false;
 
   state.questions = state.questions.map((question) => {
@@ -6623,7 +7077,7 @@ export async function updateCompletedTestQuestion(input: {
 
     return {
       ...question,
-      correctOptionIndex: normalizedDraft.correctOptionIndex,
+      ...questionKeyFields(normalizedDraft),
       options: normalizedDraft.options,
       prompt: normalizedDraft.prompt,
       updatedAt: timestamp,
@@ -6643,7 +7097,12 @@ export async function updateCompletedTestQuestion(input: {
         }
       : report,
   );
-  rescoreAttemptsForScheduledTest(state, scheduledTest);
+  const nextQuestion = state.questions.find((question) => question.id === input.questionId);
+
+  if (previousQuestion && nextQuestion) {
+    recordAnswerKeyChange(state, previousQuestion, nextQuestion, input.changedByLabel ?? "Test creator");
+  }
+
   await writeStore(state);
 
   return getAdminTestReview(input.testId, input.actorId);
@@ -6944,9 +7403,11 @@ export async function createScheduledGame(input: {
 }) {
   let whatsappRecipients: Array<{ name: string; phone: string }> = [];
   let groupNamesLabel = "Group";
+  let groupLinkLabel: string | null = null;
   let creatorNameLabel = "Test Creator";
   let creatorNumberLabel = input.actorIdentifier?.trim() || "—";
   let gameTitleLabel = "Rapid Test";
+  let gameIdLabel = "";
 
   const createdGame = await withSerializedGameMutation((state) => {
     const actorIdentifier = normalizeParticipantIdentifier(input.actorIdentifier);
@@ -6978,12 +7439,17 @@ export async function createScheduledGame(input: {
       throw new Error("Rapid tests require at least 4 unique current members across the selected groups.");
     }
 
+    // Rapid tests use one timed tap per question, so ordering and multi-answer questions are skipped.
     const availableQuestionIds = dedupe(pool.questionIds).filter((questionId) =>
-      state.questions.some((question) => question.id === questionId && !isQuestionExcludedFromTests(state, question)),
+      state.questions.some((question) =>
+        question.id === questionId
+        && !isQuestionExcludedFromTests(state, question)
+        && getQuestionType(question) === "objective"
+        && !allowsMultipleAnswers(question)),
     );
 
     if (availableQuestionIds.length < GAME_QUESTION_COUNT) {
-      throw new Error(`Games require a question pool with at least ${GAME_QUESTION_COUNT} questions.`);
+      throw new Error(`Games require a question pool with at least ${GAME_QUESTION_COUNT} questions that have a single correct answer.`);
     }
 
     const timestamp = new Date().toISOString();
@@ -7057,11 +7523,15 @@ export async function createScheduledGame(input: {
     creatorNameLabel = input.actorLabel?.trim() || creatorProfile?.label?.trim() || actorIdentifier || "Test Creator";
     creatorNumberLabel = actorIdentifier || "—";
     gameTitleLabel = title;
+    gameIdLabel = game.id;
+    groupLinkLabel = buildGroupLink(groups.find((group) => Boolean(group)));
     if (input.sendWhatsAppNotification) {
-      whatsappRecipients = participants.map((participant) => ({
-        name: participant.label || participant.identifier,
-        phone: participant.identifier,
-      }));
+      whatsappRecipients = participants
+        .filter((participant) => !identifiersMatch(participant.identifier, actorIdentifier))
+        .map((participant) => ({
+          name: participant.label || participant.identifier,
+          phone: participant.identifier,
+        }));
     }
 
     state.games = [game, ...state.games];
@@ -7072,11 +7542,13 @@ export async function createScheduledGame(input: {
     void Promise.allSettled(
       whatsappRecipients.map((recipient) =>
         sendRapidTestScheduledWhatsAppNotification({
+          groupLink: groupLinkLabel,
           participantName: recipient.name,
           participantPhone: recipient.phone,
           testCreatorName: creatorNameLabel,
           testCreatorNumber: creatorNumberLabel,
           testGroup: groupNamesLabel,
+          testLink: `${getPublicBaseUrl()}/user/game/${encodeURIComponent(gameIdLabel)}`,
           testName: gameTitleLabel,
         }),
       ),
@@ -7104,12 +7576,14 @@ export async function dispatchDueScheduledTestWhatsAppReminders(nowMs = Date.now
   }
 
   const jobs: Array<{
+    groupLink: string | null;
     participantName: string;
     participantPhone: string;
     startsAt: string;
     testCreatorName: string;
     testCreatorNumber: string;
     testGroup: string;
+    testLink: string;
     testName: string;
   }> = [];
 
@@ -7133,15 +7607,20 @@ export async function dispatchDueScheduledTestWhatsAppReminders(nowMs = Date.now
         || "Test Creator";
       const creatorNumber = test.creatorIdentifier || "—";
       const recipients = resolveParticipantIdentifiers(state, test.participantIds ?? [], test.participantGroupIds ?? []);
+      const groupLink = buildGroupLink(state.participantGroups.find((g) => (test.participantGroupIds ?? []).includes(g.id)));
+      const testLink = buildTestLink(test);
       for (const recipientIdentifier of recipients) {
+        if (test.creatorIdentifier && identifiersMatch(recipientIdentifier, test.creatorIdentifier)) continue;
         const profile = state.participants.find((p) => identifiersMatch(p.identifier, recipientIdentifier));
         jobs.push({
+          groupLink,
           participantName: profile?.label?.trim() || recipientIdentifier,
           participantPhone: recipientIdentifier,
           startsAt: test.startsAt,
           testCreatorName: creatorName,
           testCreatorNumber: creatorNumber,
           testGroup: groupNames,
+          testLink,
           testName: test.title,
         });
       }

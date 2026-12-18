@@ -10,10 +10,13 @@ import {
 } from "@aws-sdk/lib-dynamodb";
 import {
   buildPollRecurrenceCycles,
+  buildPollStartUpdate,
   createEntityId,
   createPersistentPollQuestion,
   normalizeWorkspaceBranding,
   normalizePollQuestionDraft,
+  normalizeLegacyScheduledPoll,
+  planPollStop,
   resolveScheduledPollStatus,
   validatePollQuestionDraft,
   type PollAttempt,
@@ -36,6 +39,7 @@ type CreateScheduledPollInput = {
   creatorIdentifier?: string | null;
   endsAt: string;
   generateQrCode: boolean;
+  manualStart?: boolean;
   openPollRequiresRegistration?: boolean;
   participantGroupIds: string[];
   participantType: PollParticipantType;
@@ -149,7 +153,7 @@ async function scanAllItems<T>(tableName: string): Promise<T[]> {
 }
 
 function hydrateScheduledPolls(polls: ScheduledPoll[], attempts?: PollAttempt[]) {
-  return polls.map((poll) => ({
+  return polls.map(normalizeLegacyScheduledPoll).map((poll) => ({
     ...poll,
     branding: normalizeWorkspaceBranding(poll.branding),
     creatorDisplayName: poll.creatorDisplayName ?? null,
@@ -519,6 +523,7 @@ export async function createScheduledPollInBackend(input: CreateScheduledPollInp
     creatorIdentifier: input.creatorIdentifier?.trim() || null,
     endsAt: cycle.endsAt,
     id: createEntityId("poll"),
+    ...(input.manualStart && !recurrenceFrequency ? { manualStart: true, startedAt: null } : {}),
     openPollRequiresRegistration: input.participantType === "open" ? Boolean(input.openPollRequiresRegistration) : false,
     participantGroupIds,
     participantType: input.participantType,
@@ -532,7 +537,7 @@ export async function createScheduledPollInBackend(input: CreateScheduledPollInp
       ? `TRAPIT-POLL-${createEntityId("access").replace(/-/g, "").toUpperCase()}`
       : null,
     startsAt: cycle.startsAt,
-    status: resolveScheduledPollStatus(cycle),
+    status: resolveScheduledPollStatus({ ...cycle, ...(input.manualStart && !recurrenceFrequency ? { manualStart: true, startedAt: null } : {}) }),
     title,
     updatedAt: timestamp,
   }));
@@ -547,6 +552,46 @@ export async function createScheduledPollInBackend(input: CreateScheduledPollInp
   }));
 
   return listScheduledPollsFromBackend(input.createdBy);
+}
+
+async function loadOwnedPollForLifecycle(pollId: string, actorId: string | null) {
+  const polls = hydrateScheduledPolls(await scanAllItems<ScheduledPoll>(getPollTables().scheduledPolls));
+  const poll = polls.find((entry) => entry.id === pollId);
+
+  if (!poll) {
+    throw new Error("The selected poll could not be found.");
+  }
+
+  if (actorId && poll.createdBy !== actorId) {
+    throw new Error("You can only manage polls you scheduled.");
+  }
+
+  return { poll, polls };
+}
+
+export async function startScheduledPollInBackend(input: { actorId: string | null; pollId: string }) {
+  const { poll } = await loadOwnedPollForLifecycle(input.pollId, input.actorId);
+  const update = buildPollStartUpdate(poll);
+
+  await getDocumentClient().send(new PutCommand({
+    Item: { ...poll, ...update, status: "live", updatedAt: new Date().toISOString() },
+    TableName: getPollTables().scheduledPolls,
+  }));
+
+  return listScheduledPollsFromBackend(input.actorId);
+}
+
+export async function stopScheduledPollInBackend(input: { actorId: string | null; pollId: string }) {
+  const { poll, polls } = await loadOwnedPollForLifecycle(input.pollId, input.actorId);
+  const { removeIds, updates } = planPollStop(polls, poll);
+  const transactItems = [
+    ...removeIds.map((id) => ({ Delete: { Key: { id }, TableName: getPollTables().scheduledPolls } })),
+    ...updates.map((update) => ({ Put: { Item: { ...update, status: "completed" }, TableName: getPollTables().scheduledPolls } })),
+  ];
+
+  await getDocumentClient().send(new TransactWriteCommand({ TransactItems: transactItems }));
+
+  return listScheduledPollsFromBackend(input.actorId);
 }
 
 export async function updateScheduledPollInBackend(input: UpdateScheduledPollInput) {
@@ -711,7 +756,12 @@ export async function updateScheduledPollInBackend(input: UpdateScheduledPollInp
       ? existingPoll.shareCode ?? `TRAPIT-POLL-${createEntityId("access").replace(/-/g, "").toUpperCase()}`
       : null,
     startsAt: input.startsAt,
-    status: resolveScheduledPollStatus({ endsAt: input.endsAt, startsAt: input.startsAt }),
+    status: resolveScheduledPollStatus({
+      endsAt: input.endsAt,
+      manualStart: existingPoll.manualStart,
+      startedAt: existingPoll.startedAt,
+      startsAt: input.startsAt,
+    }),
     title,
     updatedAt: timestamp,
   };

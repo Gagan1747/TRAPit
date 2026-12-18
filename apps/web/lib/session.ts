@@ -7,9 +7,10 @@ import {
   type AuthSession,
   type UserRole,
 } from "@trapit/auth";
-import { cookies } from "next/headers";
+import { cookies, headers } from "next/headers";
 import { redirect } from "next/navigation";
 
+import { getSafeAuthReturnPath } from "./auth-return-path";
 import { getWebAuthSetupMessage, isWebAuthConfigured } from "./auth-config";
 import { verifyWebTokens, type CognitoTokens } from "./cognito";
 import { getSignInActivity, recordSignInActivity } from "./sign-in-activity-store";
@@ -184,7 +185,8 @@ export async function requireWebSession(role: UserRole | UserRole[]) {
   const session = await getWebSession();
 
   if (!session) {
-    redirect("/sign-in?error=session");
+    const returnPath = getSafeAuthReturnPath(headers().get("x-trapit-path"));
+    redirect(`/sign-in?error=session${returnPath ? `&redirect=${encodeURIComponent(returnPath)}` : ""}`);
   }
 
   if (!allowedRoles.includes(session.role)) {

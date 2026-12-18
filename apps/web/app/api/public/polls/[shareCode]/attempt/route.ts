@@ -52,7 +52,8 @@ export async function POST(
     startedAt?: string;
   };
   const userId = actor?.identifier ?? body.guestId?.trim() ?? "";
-  const requiresParticipantName = Boolean(actor?.isRegistered);
+  // Guests of open polls give their name, like the test page, before responding.
+  const requiresParticipantName = true;
 
   if (
     !body.startedAt
@@ -62,7 +63,7 @@ export async function POST(
     || (requiresParticipantName && !body.participantName?.trim())
   ) {
     return NextResponse.json(
-      { error: "Started time, completed time, guest session, and answers are required. Registered users must also provide a name." },
+      { error: "Started time, completed time, guest session, answers, and your name are required." },
       { status: 400 },
     );
   }

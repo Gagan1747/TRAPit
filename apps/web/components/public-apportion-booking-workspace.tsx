@@ -9,6 +9,7 @@ import { formatShortDateTimeIst } from "../lib/date-format";
 import { formatPhoneNumberForDisplay } from "../lib/privacy";
 import { ApportionCancellationDialog } from "./apportion-cancellation-dialog";
 import { markNotificationPromptOpportunity } from "./browser-push-prompt";
+import { MyAppointmentsDrawer } from "./my-appointments-drawer";
 
 const WEEKDAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 const WEEKDAY_SHORT_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -98,6 +99,7 @@ type BookingPayload = {
       address: string;
       dailyHours?: Array<{ weekday: number; workingHours: string; workingHoursSecondWindow: string }>;
       id: string;
+      locationLink?: string;
       name: string;
       workingDays: string;
       workingHours: string;
@@ -123,7 +125,7 @@ type BookingPayload = {
 
 type BookingResponse = {
   appointment?: { id: string };
-  invitation?: { id: string; status: "pending" };
+  invitation?: { id: string; status: "accepted" | "pending" };
   appointmentCount?: number;
   caution: string | null;
 };
@@ -584,6 +586,8 @@ export function PublicApportionBookingWorkspace({ shareCode, initialServiceId, i
   const [messageError, setMessageError] = useState<string | null>(null);
   const [updatingAppointmentId, setUpdatingAppointmentId] = useState<string | null>(null);
   const [cancellationAppointment, setCancellationAppointment] = useState<OwnerServiceAppointment | null>(null);
+  const [isMyAppointmentsOpen, setIsMyAppointmentsOpen] = useState(false);
+  const [ownerBookedOnly, setOwnerBookedOnly] = useState(false);
   const normalizedTargetPhone = targetPhone.trim().replace(/[\s()-]/g, "");
   const lookupContext = JSON.stringify([shareCode, selectedOwnerIdentifier, selectedServiceId, normalizedTargetPhone]);
   lookupContextRef.current = lookupContext;
@@ -917,7 +921,7 @@ export function PublicApportionBookingWorkspace({ shareCode, initialServiceId, i
           method: "POST",
         }),
       );
-      const successLabel = bookingPayload.invitation ? "Invitation sent." : bookingPayload.appointmentCount && bookingPayload.appointmentCount > 1
+      const successLabel = bookingPayload.invitation ? "Invitation sent and appointment accepted." : bookingPayload.appointmentCount && bookingPayload.appointmentCount > 1
         ? `${bookingPayload.appointmentCount} appointments booked.`
         : "Appointment booked.";
 
@@ -1547,6 +1551,15 @@ export function PublicApportionBookingWorkspace({ shareCode, initialServiceId, i
                   );
                 })}
               </div>
+              {(() => {
+                const customLink = selectedAddressOption?.location.locationLink?.trim() ?? "";
+                const address = selectedAddressOption?.location.address?.trim() ?? "";
+                const mapsHref = /^https?:\/\//i.test(customLink)
+                  ? customLink
+                  : address ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(address)}` : "";
+
+                return mapsHref ? <a className="apportion-maps-link" href={mapsHref} rel="noreferrer" target="_blank">Open in Google Maps</a> : null;
+              })()}
             </div>
 
             {addressServices.length > 0 ? (
@@ -1687,9 +1700,15 @@ export function PublicApportionBookingWorkspace({ shareCode, initialServiceId, i
             <div className="form-stack apportion-booking-form">
             {isOwnBusinessViewer ? (
               <div className="field">
-                <label htmlFor="apportion-appointment-time">
-                  {isPastSelectedDate ? `Appointments & slots (${selectedDateLabel})` : "Appointment slots"}
-                </label>
+                <div className="apportion-time-label-row">
+                  <label htmlFor="apportion-appointment-time">
+                    {isPastSelectedDate ? `Appointment time (${selectedDateLabel})` : "Appointment time"}
+                  </label>
+                  <label className="apportion-booked-only-toggle">
+                    <input checked={ownerBookedOnly} type="checkbox" onChange={(event) => setOwnerBookedOnly(event.target.checked)} />
+                    Booked only
+                  </label>
+                </div>
                 {payload.business.justAddToList && !isPastSelectedDate ? (
                   <p className="muted-text">
                     Queue size: {queueCountForSelectedDate}
@@ -1697,8 +1716,8 @@ export function PublicApportionBookingWorkspace({ shareCode, initialServiceId, i
                   </p>
                 ) : null}
                 {ownerSlotCards.length ? (
-                  <div className="apportion-slot-grid is-single-column-scroll" role="group" aria-label="Appointment slots">
-                    {ownerSlotCards.map((card) => {
+                  <div className="apportion-slot-grid is-single-column-scroll is-six-owner-rows" role="group" aria-label="Appointment slots">
+                    {ownerSlotCards.filter((card) => !ownerBookedOnly || card.kind === "booked").map((card) => {
                       if (card.kind === "booked") {
                         const { appointment, isPastRecord, slotLabel } = card;
                         const formattedPhone = formatPhoneNumberForDisplay(
@@ -1734,6 +1753,7 @@ export function PublicApportionBookingWorkspace({ shareCode, initialServiceId, i
                             <div className="apportion-owner-slot-center">
                               <strong className="apportion-owner-slot-name">{appointment.requesterName || "Customer"}</strong>
                               <span className="apportion-owner-slot-phone">{formattedPhone}</span>
+                              {appointment.notes?.trim() ? <span className="apportion-owner-slot-notes">{appointment.notes.trim()}</span> : null}
                             </div>
                             <div className="apportion-owner-slot-right">
                               {!isPastRecord ? (
@@ -1842,7 +1862,7 @@ export function PublicApportionBookingWorkspace({ shareCode, initialServiceId, i
               <div className="field">
                 <label htmlFor="apportion-appointment-time">Appointment time</label>
                 {visibleSlots.length ? (
-                  <div className="apportion-slot-grid is-single-column-scroll" role="group" aria-label="Available appointment times">
+                  <div className="apportion-slot-grid is-single-column-scroll is-six-rows" role="group" aria-label="Available appointment times">
                     {visibleSlots.map((slot) => (
                       <div className="apportion-slot-chip-wrap" key={slot.startsAt} style={{ position: "relative" }}>
                         <button
@@ -1893,10 +1913,13 @@ export function PublicApportionBookingWorkspace({ shareCode, initialServiceId, i
               />
             </div>
             {feedback ? <p className="muted-text" role="status">{feedback}{ticketUrl ? <> <a href={ticketUrl}>My Dashboard</a></> : null}</p> : null}
-            <div className="inline-actions">
+            <div className="inline-actions apportion-bottom-action-bar">
               <button className="button" disabled={isPastSelectedDate || isBooking || isLookingUp || (isTargeted && !targetIsVerified) || !selectedLocation || !selectedDateKey || (!payload.business.justAddToList && !selectedSlot) || (payload.business.justAddToList && !queueEstimate) || (recurringAllowed && recurrenceMode !== "none" && (!!recurrenceError || !plannedDateKeys.length))} type="button" onClick={() => void handleBookAppointment()}>
                 {isBooking ? <LoaderCircle aria-hidden="true" className="apportion-spinner" size={18} /> : isTargeted ? <Send aria-hidden="true" size={18} /> : null}{isBooking ? isTargeted ? "Sending..." : "Booking..." : "Book"}
               </button>
+              <a className="button-secondary" href="/user?tab=apportion&open=search">Search</a>
+              <a className="button-secondary" href="/user?tab=apportion&open=business">Business Panel</a>
+              <button className="button-secondary" type="button" onClick={() => setIsMyAppointmentsOpen(true)}>My Appointments</button>
               <a className="button-secondary" href="/user?tab=apportion">My Dashboard</a>
             </div>
             <p className="muted-text">Booking user: {payload.viewerName}</p>
@@ -1904,6 +1927,8 @@ export function PublicApportionBookingWorkspace({ shareCode, initialServiceId, i
           </div>
         </div>
       </section>
+
+      {isMyAppointmentsOpen ? <MyAppointmentsDrawer onClose={() => setIsMyAppointmentsOpen(false)} /> : null}
 
       {cancellationAppointment ? (
         <ApportionCancellationDialog

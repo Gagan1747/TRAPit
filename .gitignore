@@ -11,3 +11,7 @@ renflair-sample/*
 !renflair-sample/.gitkeep
 review-assets/game-html/trapit.html
 *tsbuildinfo
+.vscode/
+apps/web/data/*.json
+apps/web/data/*.backup
+packages/testing/data/

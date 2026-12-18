@@ -3,7 +3,8 @@ import { NextResponse } from "next/server";
 
 import { reconcileUnregisteredApportionRecordsForUser } from "../../../../lib/apportion-store";
 import { getCognitoErrorMessage, signInWithCognito, verifyWebTokens } from "../../../../lib/cognito";
-import { createWebSession, getWebSession, recordWebSignIn } from "../../../../lib/session";
+import { removeOwnedWebPushSubscription } from "../../../../lib/notification-store";
+import { createWebSession, destroyWebSession, getWebSession, recordWebSignIn } from "../../../../lib/session";
 import { hasAcceptedCurrentTerms, recordTermsConsentForSession } from "../../../../lib/terms-consent-store";
 import { resolveAssignedCategoryForSession } from "../../../../lib/user-category-store";
 
@@ -13,6 +14,7 @@ export async function POST(request: Request) {
       phoneNumber?: string;
       password?: string;
       acceptedTerms?: boolean;
+      pushEndpoint?: string;
     };
     const phoneNumber = body.phoneNumber?.trim();
     const password = body.password?.trim();
@@ -44,19 +46,19 @@ export async function POST(request: Request) {
     }
 
     const existingSession = await getWebSession();
-
-    if (
+    const switchedAccount = Boolean(
       existingSession &&
       ((existingSession.sub && session.sub && existingSession.sub !== session.sub) ||
-        (!existingSession.sub && !session.sub && existingSession.phoneNumber !== session.phoneNumber))
-    ) {
-      return NextResponse.json(
-        {
-          error:
-            "This device is already signed in to another account. Please sign out first before using a different account.",
-        },
-        { status: 409 },
-      );
+        (!existingSession.sub && !session.sub && existingSession.phoneNumber !== session.phoneNumber)),
+    );
+
+    if (switchedAccount) {
+      // Sign the previous account out of this device before the new account takes over.
+      const pushEndpoint = body.pushEndpoint?.trim();
+      if (pushEndpoint && existingSession?.sub) {
+        await removeOwnedWebPushSubscription(pushEndpoint, existingSession.sub).catch(() => undefined);
+      }
+      await destroyWebSession();
     }
 
     await createWebSession(tokens);
@@ -71,6 +73,7 @@ export async function POST(request: Request) {
       previousSignInAt: signInActivity.previousSignInAt,
       redirectTo: getDashboardPath(resolvedSession.role),
       session: resolvedSession,
+      switchedAccount,
     });
   } catch (error) {
     return NextResponse.json(

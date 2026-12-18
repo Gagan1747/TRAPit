@@ -1,14 +1,16 @@
 import { getSessionDisplayName, getSessionIdentifier } from "@trapit/auth";
 
 import { AdminQuestionWorkspace } from "../../components/admin-question-workspace";
+import { DashboardWelcomeLink } from "../../components/dashboard-welcome-link";
 import { isWebAuthConfigured } from "../../lib/auth-config";
+import { parseDashboardTab, parseJoinTarget } from "../../lib/link-destination";
 import { getPreviousWebSignIn, requireWebSession } from "../../lib/session";
 import { isSuperAdminIdentifier } from "../../lib/workspace-actor";
 
 export default async function UserPage({
   searchParams,
 }: {
-  searchParams?: { appointmentId?: string; tab?: string; view?: string };
+  searchParams?: { appointmentId?: string; code?: string; join?: string; open?: string; tab?: string; view?: string };
 }) {
   const session = await requireWebSession(["user", "admin"]);
   const authConfigured = isWebAuthConfigured();
@@ -16,6 +18,8 @@ export default async function UserPage({
   const displayName = getSessionDisplayName(session) ?? "User";
   const isSuperAdmin = isSuperAdminIdentifier(session.phoneNumber ?? sessionIdentifier);
   const previousSignInAt = authConfigured ? await getPreviousWebSignIn(session) : null;
+  const initialTab = parseDashboardTab(searchParams?.tab);
+  const initialJoinTarget = parseJoinTarget(searchParams?.join, searchParams?.code);
 
   return (
     <main className="page-shell">
@@ -23,9 +27,7 @@ export default async function UserPage({
         <div className="compact-head">
           <div>
             <h1 className="hero-title">
-              <a className="dashboard-title-link" href="/user?home=both">
-                Welcome, {displayName}!
-              </a>
+              <DashboardWelcomeLink displayName={displayName} />
             </h1>
             <p className="hero-kicker">TRAPit workspace</p>
           </div>
@@ -35,7 +37,10 @@ export default async function UserPage({
           currentAdminIdentifier={sessionIdentifier}
           currentUserCategory={session.userCategory}
           initialAppointmentId={searchParams?.appointmentId}
-          initialOpenSection="apportion"
+          initialApportionAction={searchParams?.open === "search" || searchParams?.open === "business" || searchParams?.open === "appointments" ? searchParams.open : null}
+          initialJoinTarget={initialJoinTarget}
+          initialOpenSection={initialTab === "groups" ? "manage-groups" : initialTab === "test" || initialTab === "poll" ? "history" : "apportion"}
+          initialResultsMode={initialTab === "poll" ? "polls" : "tests"}
           isSuperAdmin={isSuperAdmin}
           previousSignInAt={previousSignInAt}
         />

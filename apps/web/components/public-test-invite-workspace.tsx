@@ -1,8 +1,10 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
 
 import { formatShortDateTime } from "../lib/date-format";
+import { resolveTestLinkDestination } from "../lib/link-destination";
 
 type InvitePayload = {
   actor: {
@@ -12,6 +14,7 @@ type InvitePayload = {
   };
   access: {
     canRequestAccess: boolean;
+    hasAttempt?: boolean;
     isGroupMember: boolean;
     requestStatus: "accepted" | "pending" | "rejected" | null;
   };
@@ -48,6 +51,7 @@ type PublicTestInviteWorkspaceProps = {
 };
 
 export function PublicTestInviteWorkspace({ shareCode }: PublicTestInviteWorkspaceProps) {
+  const router = useRouter();
   const [feedback, setFeedback] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isRequestingAccess, setIsRequestingAccess] = useState(false);
@@ -92,19 +96,18 @@ export function PublicTestInviteWorkspace({ shareCode }: PublicTestInviteWorkspa
   }, [shareCode]);
 
   useEffect(() => {
-    if (
-      !payload
-      || !payload.actor.isRegistered
-      || payload.access.isGroupMember
-      || payload.access.requestStatus === "pending"
-      || payload.test.inviteJoinMode !== "automatic"
-      || isRequestingAccess
-    ) {
+    if (!payload?.actor.isRegistered) {
       return;
     }
 
-    void handleRequestAccess(true);
-  }, [isRequestingAccess, payload]);
+    router.replace(resolveTestLinkDestination({
+      code: shareCode,
+      hasAttempt: Boolean(payload.access.hasAttempt),
+      isGroupMember: payload.access.isGroupMember,
+      status: payload.test.status,
+      testId: payload.test.id,
+    }));
+  }, [payload, router, shareCode]);
 
   async function handleRequestAccess(automatic = false) {
     setIsRequestingAccess(true);

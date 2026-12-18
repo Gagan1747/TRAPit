@@ -5,10 +5,12 @@ import { getAdminTestReview, updateCompletedTestQuestion } from "../../../../../
 
 type AdminTestReviewBody = {
   correctOptionIndex?: number;
+  correctOptionIndexes?: number[];
   mode?: "update-question";
   options?: string[];
   prompt?: string;
   questionId?: string;
+  questionType?: "objective" | "ordering";
 };
 
 export async function GET(
@@ -59,10 +61,13 @@ export async function POST(
 
     const payload = await updateCompletedTestQuestion({
       actorId: actor.sub,
+      changedByLabel: actor.identifier ?? "Test creator",
       correctOptionIndex: body.correctOptionIndex,
+      correctOptionIndexes: Array.isArray(body.correctOptionIndexes) ? body.correctOptionIndexes : undefined,
       options: body.options,
       prompt: body.prompt,
       questionId: body.questionId,
+      questionType: body.questionType === "ordering" ? "ordering" : undefined,
       testId: context.params.testId,
     });
 

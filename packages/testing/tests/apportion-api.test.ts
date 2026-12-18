@@ -510,7 +510,7 @@ describe("Apportion targeted invitation API", () => {
     const response = await post({ requesterIdentifier: STAFF, requesterName: "Spoofed", requesterPhone: STAFF, actorIdentifier: STAFF });
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ invitation: { id: "invitation", status: "pending" }, appointmentCount: 1, caution: null });
-    expect(fixtures.invite).toHaveBeenCalledExactlyOnceWith({ actorIdentifier: OWNER, ownerIdentifier: OWNER, serviceId: "therapy", locationId: "location-1", requesterIdentifier: "+919333333333", requesterName: "Registered Name", requesterPhone: "+919333333333", notes: undefined, occurrences: [{ serviceDateKey: "2026-10-05", startsAt: "2026-10-05T04:30:00.000Z" }] });
+    expect(fixtures.invite).toHaveBeenCalledExactlyOnceWith({ actorIdentifier: OWNER, ownerIdentifier: OWNER, serviceId: "therapy", locationId: "location-1", requesterIdentifier: "+919333333333", requesterName: "Registered Name", requesterPhone: "+919333333333", notes: undefined, occurrences: [{ serviceDateKey: "2026-10-05", startsAt: "2026-10-05T04:30:00.000Z" }], autoAccept: true });
     expect(fixtures.create).not.toHaveBeenCalled();
   });
   it("rechecks the registered target on POST even after a successful lookup", async () => {
