@@ -3,8 +3,10 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
+import { matchApportionIdentity } from "@trapit/testing";
 
 import { formatPhoneNumberForDisplay } from "../lib/privacy";
+import type { ApportionInvitation } from "./apportion-appointment-log";
 import { ApportionCancellationDialog } from "./apportion-cancellation-dialog";
 
 type MyAppointment = {
@@ -12,20 +14,27 @@ type MyAppointment = {
   assignedStaffPhone?: string | null;
   canMessage?: boolean;
   currentStatus: string;
+  hasUnreadMessages?: boolean;
   id: string;
   justAddToList: boolean;
   locationName: string;
   messages: Array<{ authorIdentifier: string; body: string; createdAt: string; id: string }>;
   notes: string | null;
+  originalStartsAt?: string | null;
   ownerName: string | null;
   queuePosition: number | null;
   requesterIdentifier: string;
   serviceName?: string;
+  sourceInvitationId?: string;
   startsAt: string;
 };
 
+type InvitationList = { invitations: ApportionInvitation[]; viewerIdentifier: string };
+
 const ACTIVE_STATUSES = new Set(["pending", "present-in-person", "pushed-back", "delayed"]);
 const IST = "Asia/Kolkata";
+
+const invitationMark = <abbr className="apportion-invite-mark" title="Invitation appointment">i</abbr>;
 
 function formatDate(value: string) {
   return new Intl.DateTimeFormat("en-IN", { day: "2-digit", month: "short", timeZone: IST }).format(new Date(value));
@@ -45,19 +54,26 @@ async function readJson<T>(response: Response) {
   return payload;
 }
 
-export function MyAppointmentsDrawer({ onClose }: { onClose: () => void }) {
+export function MyAppointmentsDrawer({ initialThreadId, onClose }: { initialThreadId?: string; onClose: () => void }) {
   const [appointments, setAppointments] = useState<MyAppointment[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [threadId, setThreadId] = useState<string | null>(null);
+  const [threadId, setThreadId] = useState<string | null>(initialThreadId ?? null);
   const [messageDraft, setMessageDraft] = useState("");
   const [isSending, setIsSending] = useState(false);
   const [cancelId, setCancelId] = useState<string | null>(null);
+  const [invitationData, setInvitationData] = useState<InvitationList>({ invitations: [], viewerIdentifier: "" });
+  const [cancelInvitationId, setCancelInvitationId] = useState<string | null>(null);
+  const [busyInvitationId, setBusyInvitationId] = useState<string | null>(null);
   const [now] = useState(() => Date.now());
 
   const load = useCallback(async () => {
     try {
-      const payload = await readJson<{ appointments: MyAppointment[] }>(await fetch("/api/user/apportion?mine=1", { cache: "no-store" }));
+      const [payload, invitations] = await Promise.all([
+        fetch("/api/user/apportion?mine=1", { cache: "no-store" }).then((response) => readJson<{ appointments: MyAppointment[] }>(response)),
+        fetch("/api/user/apportion/invitations", { cache: "no-store" }).then((response) => readJson<InvitationList>(response)),
+      ]);
       setAppointments(payload.appointments);
+      setInvitationData(invitations);
       setError(null);
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : "Unable to load your appointments.");
@@ -79,6 +95,78 @@ export function MyAppointmentsDrawer({ onClose }: { onClose: () => void }) {
     };
   }, [appointments, now]);
   const thread = appointments?.find((entry) => entry.id === threadId) ?? null;
+  // Accepted invitations already appear as appointments.
+  const invitations = invitationData.invitations.filter((entry) => entry.status !== "accepted").map((entry) =>
+    entry.status === "pending" && Date.parse(entry.expiresAt) <= now ? { ...entry, status: "expired" as const } : entry);
+  const pendingInvitations = invitations.filter((entry) => entry.status === "pending");
+  const closedInvitations = invitations.filter((entry) => entry.status !== "pending");
+
+  // Opening a thread marks its messages as read.
+  const lastMessageId = thread?.messages.at(-1)?.id;
+  useEffect(() => {
+    if (!threadId || !lastMessageId) return;
+    void fetch("/api/user/apportion", {
+      body: JSON.stringify({ action: "mark-read", appointmentId: threadId, lastMessageId }),
+      headers: { "Content-Type": "application/json" },
+      method: "PATCH",
+    }).then((response) => {
+      if (response.ok) setAppointments((current) => current?.map((entry) => entry.id === threadId ? { ...entry, hasUnreadMessages: false } : entry) ?? current);
+    });
+  }, [threadId, lastMessageId]);
+
+  async function respondToInvitation(invitationId: string, action: "accept" | "decline" | "cancel", reason?: string) {
+    setBusyInvitationId(invitationId);
+    try {
+      await readJson(await fetch("/api/user/apportion/invitations", {
+        body: JSON.stringify({ action, invitationId, reason }),
+        headers: { "Content-Type": "application/json" },
+        method: "PATCH",
+      }));
+      await load();
+    } catch (actionError) {
+      const message = actionError instanceof Error ? actionError.message : "Unable to update the invitation.";
+      setError(message);
+      return message;
+    } finally {
+      setBusyInvitationId(null);
+    }
+  }
+
+  function renderInvitation(invitation: ApportionInvitation, serial: number) {
+    const incoming = matchApportionIdentity(invitation.requesterIdentifier, invitationData.viewerIdentifier);
+    const name = incoming ? invitation.ownerName || "Business" : invitation.requesterName;
+    const startsAt = invitation.occurrences[0]?.startsAt ?? invitation.createdAt;
+    const busy = busyInvitationId === invitation.id;
+
+    return (
+      <div className="apportion-owner-slot-card my-appointment-card" key={invitation.id}>
+        <div className="apportion-owner-slot-left my-appointment-left">
+          <strong>{serial}</strong>
+          <span>{invitationMark} {formatDate(startsAt)}</span>
+          <span>{formatTime(startsAt)}</span>
+        </div>
+        <div className="apportion-owner-slot-center">
+          <strong className="apportion-owner-slot-name">{name}</strong>
+          <span className="apportion-owner-slot-phone">
+            {[incoming ? "Invitation for you" : "Invitation you sent", invitation.serviceName, invitation.occurrences.length > 1 ? `${invitation.occurrences.length} appointments` : null].filter(Boolean).join(" · ")}
+          </span>
+          <span className="apportion-owner-slot-notes">{invitation.messages?.at(-1)?.body || invitation.notes || invitation.locationAddress}</span>
+        </div>
+        <div className="apportion-owner-slot-right">
+          {invitation.status !== "pending" ? (
+            <span className="muted-text">{invitation.status.charAt(0).toUpperCase() + invitation.status.slice(1)}</span>
+          ) : incoming ? (
+            <>
+              <button aria-label={`Accept invitation from ${name}`} className="apportion-slot-action-icon is-done" disabled={busy} title="Accept" type="button" onClick={() => void respondToInvitation(invitation.id, "accept")}>✓</button>
+              <button aria-label={`Decline invitation from ${name}`} className="apportion-slot-action-icon is-cancel" disabled={busy} title="Decline" type="button" onClick={() => void respondToInvitation(invitation.id, "decline")}>✕</button>
+            </>
+          ) : (
+            <button aria-label={`Cancel invitation to ${name}`} className="apportion-slot-action-icon is-cancel" disabled={busy} title="Cancel" type="button" onClick={() => setCancelInvitationId(invitation.id)}>✕</button>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   async function sendMessage() {
     const message = messageDraft.trim();
@@ -139,13 +227,16 @@ export function MyAppointmentsDrawer({ onClose }: { onClose: () => void }) {
         <div className="apportion-owner-slot-left my-appointment-left">
           <strong>{serial}</strong>
           {appointment.justAddToList ? <span>Queue #{appointment.queuePosition ?? "-"}</span> : null}
-          <span>{formatDate(appointment.startsAt)}</span>
+          <span>{appointment.sourceInvitationId ? <>{invitationMark} </> : null}{formatDate(appointment.startsAt)}</span>
           <span>{appointment.justAddToList ? `Est. ${formatTime(appointment.startsAt)}` : formatTime(appointment.startsAt)}</span>
+          {appointment.originalStartsAt && appointment.originalStartsAt !== appointment.startsAt ? (
+            <span className="muted-text">was {formatDate(appointment.originalStartsAt)} {formatTime(appointment.originalStartsAt)}</span>
+          ) : null}
         </div>
         <div className="apportion-owner-slot-center">
           <strong className="apportion-owner-slot-name">{appointment.ownerName || "Business"}</strong>
           <span className="apportion-owner-slot-phone">{[appointment.assignedStaffName, providerPhone].filter(Boolean).join(" · ") || appointment.serviceName || ""}</span>
-          <span className="apportion-owner-slot-notes">{appointment.notes || "No notes"}</span>
+          <span className="apportion-owner-slot-notes">{appointment.hasUnreadMessages ? <span aria-label="Unread messages" className="apportion-unread-dot" /> : null}{appointment.messages.at(-1)?.body || appointment.notes || "No notes"}</span>
         </div>
         <div className="apportion-owner-slot-right">
           {isActive ? (
@@ -201,10 +292,14 @@ export function MyAppointmentsDrawer({ onClose }: { onClose: () => void }) {
             </>
           ) : appointments ? (
             <>
-              <h3>Upcoming &amp; live ({upcoming.length})</h3>
-              {upcoming.length ? upcoming.map((entry, index) => renderCard(entry, index + 1)) : <p className="muted-text">No upcoming appointments.</p>}
-              <h3>Completed ({completed.length})</h3>
-              {completed.length ? completed.map((entry, index) => renderCard(entry, upcoming.length + index + 1)) : <p className="muted-text">No completed appointments.</p>}
+              <h3>Upcoming &amp; live ({pendingInvitations.length + upcoming.length})</h3>
+              {pendingInvitations.map((entry, index) => renderInvitation(entry, index + 1))}
+              {upcoming.map((entry, index) => renderCard(entry, pendingInvitations.length + index + 1))}
+              {!pendingInvitations.length && !upcoming.length ? <p className="muted-text">No upcoming appointments.</p> : null}
+              <h3>Completed ({completed.length + closedInvitations.length})</h3>
+              {completed.map((entry, index) => renderCard(entry, pendingInvitations.length + upcoming.length + index + 1))}
+              {closedInvitations.map((entry, index) => renderInvitation(entry, pendingInvitations.length + upcoming.length + completed.length + index + 1))}
+              {!completed.length && !closedInvitations.length ? <p className="muted-text">No completed appointments.</p> : null}
             </>
           ) : null}
         </div>
@@ -217,6 +312,7 @@ export function MyAppointmentsDrawer({ onClose }: { onClose: () => void }) {
         ) : null}
       </section>
       {cancelId ? <ApportionCancellationDialog onClose={() => setCancelId(null)} onConfirm={(reason) => cancelAppointment(cancelId, reason)} /> : null}
+      {cancelInvitationId ? <ApportionCancellationDialog onClose={() => setCancelInvitationId(null)} onConfirm={(reason) => respondToInvitation(cancelInvitationId, "cancel", reason)} /> : null}
     </div>,
     document.body,
   );

@@ -259,7 +259,6 @@ const USAGE_PERIOD_MS = 30 * 86_400_000;
 const REDUCED_TEST_LIMITS_EFFECTIVE_AT = new Date(process.env.TRAPIT_REDUCED_TEST_LIMITS_EFFECTIVE_AT ?? "2026-12-19T00:00:00.000Z").getTime();
 const LEGACY_TEST_LIMITS: Record<NormalUserCategory, number> = {
   "trapit-normal": 0,
-  "trapit-pro": 10,
   "trapit-pro-max": 20,
 };
 
@@ -519,7 +518,7 @@ export async function assignPaidUserCategoryFromRazorpay(input: {
   userSub: string | null;
 }) {
   if (input.category === defaultNormalUserCategory) {
-    throw new Error("Paid upgrade requires Pro or Pro Max category.");
+    throw new Error("Paid upgrade requires the Pro category.");
   }
 
   const state = await readState();

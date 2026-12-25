@@ -1268,7 +1268,7 @@ export async function listApportionInvitationsForActor(identifier: string) {
 // One row per invitation sent to a number that has not signed up yet; sign-up renames the requester and the row drops out.
 export async function listUnregisteredInvitedNumbers() {
   const state = await withAppointmentLock(() => readState(false));
-  const contacts = new Map<string, Awaited<ReturnType<typeof resolveApportionProviderContact>>>();
+  const contacts = new Map<string, Awaited<ReturnType<typeof resolveApportionProviderContact>> | null>();
   const rows = [];
 
   for (const invitation of state.invitations) {
@@ -1282,7 +1282,8 @@ export async function listUnregisteredInvitedNumbers() {
     }
 
     if (!contacts.has(invitation.ownerIdentifier)) {
-      contacts.set(invitation.ownerIdentifier, await resolveApportionProviderContact(invitation.ownerIdentifier));
+      // The inviter's name is optional; a directory failure must not hide the invited numbers.
+      contacts.set(invitation.ownerIdentifier, await resolveApportionProviderContact(invitation.ownerIdentifier).catch(() => null));
     }
 
     rows.push({

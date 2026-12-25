@@ -201,15 +201,31 @@ export type QuestionPool = {
 };
 
 export type PollQuestionDraft = {
+  // A data URL when uploading; the saved image link afterwards.
+  imageUrl?: string | null;
   options: string[];
   prompt: string;
+  // "ordering" polls ask respondents to rank every option.
+  questionType?: QuestionType;
   topic: string;
+};
+
+export type PollQuestionReport = {
+  createdAt: string;
+  pollId: string;
+  reason: string;
+  reporterIdentifier: string;
+  resolvedAt: string | null;
 };
 
 export type PersistentPollQuestion = PollQuestionDraft & {
   createdAt: string;
   createdBy: string | null;
   id: string;
+  isTagged?: boolean;
+  reports?: PollQuestionReport[];
+  // Set when a reported question was edited for future polls; the old version stays hidden.
+  retiredAt?: string | null;
   updatedAt: string;
 };
 
@@ -330,7 +346,8 @@ export type ScheduledPoll = {
 };
 
 export type PollAttempt = {
-  answers: Record<string, number | undefined>;
+  // An option index, or for ordering questions the option indexes from first to last choice.
+  answers: Record<string, AnswerValue | undefined>;
   completedAt: string;
   id: string;
   participantName?: string;
@@ -506,6 +523,8 @@ export type ScheduledTest = {
   questionCount: number;
   resolvedParticipantIdentifiers: string[];
   sendWhatsAppNotification?: boolean;
+  seriesId?: string | null;
+  repeatStepDays?: number | null;
   shareCode: string | null;
   startsAt: string;
   status: ScheduledTestStatus;
@@ -1171,8 +1190,10 @@ export function createPersistentQuestion(
 
 export function normalizePollQuestionDraft(draft: PollQuestionDraft): PollQuestionDraft {
   return {
+    imageUrl: draft.imageUrl?.trim() || null,
     options: draft.options.map((option) => option.trim()),
     prompt: draft.prompt.trim(),
+    questionType: draft.questionType === "ordering" ? "ordering" : "objective",
     topic: draft.topic.trim(),
   };
 }
@@ -1184,8 +1205,12 @@ export function validatePollQuestionDraft(draft: PollQuestionDraft): string | nu
     return "Poll question text is required.";
   }
 
-  if (normalized.options.length < 2) {
+  if (normalized.options.length < MIN_OPTION_COUNT) {
     return "Poll questions must include at least 2 options.";
+  }
+
+  if (normalized.options.length > MAX_OPTION_COUNT) {
+    return "Poll questions can have at most 10 options (A to J).";
   }
 
   if (normalized.options.some((option) => !option)) {
@@ -1208,8 +1233,10 @@ export function createPersistentPollQuestion(
     createdAt: timestamp,
     createdBy: config?.createdBy ?? null,
     id: createPollQuestionId(),
+    imageUrl: normalized.imageUrl,
     options: normalized.options,
     prompt: normalized.prompt,
+    questionType: normalized.questionType,
     topic: normalized.topic,
     updatedAt: timestamp,
   };

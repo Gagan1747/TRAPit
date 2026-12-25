@@ -54,6 +54,58 @@ async function create(kind: "standard" | "instant" = "standard", overrides: Part
 }
 const persisted = async () => JSON.parse(await readFile(file, "utf8")) as TestingWorkspaceState;
 
+describe("finding and sharing tests without their own share code", () => {
+  it("lists one search result per unjoined group and resolves the test link by id", async () => {
+    const test = await create("standard", { startsAt: new Date(epoch + 3_600_000).toISOString() });
+
+    const results = await store.searchUpcomingTestsForUser("new te", members[4]);
+    expect(results.map((result) => result.groupName)).toEqual(["a", "b"]);
+    expect(results.every((result) => result.testId === test.id && result.groupShareCode)).toBe(true);
+    expect(await store.searchUpcomingTestsForUser("new te", members[1])).toEqual([]);
+
+    expect((await store.getScheduledTestInviteByShareCode(test.id, members[4])).access.isGroupMember).toBe(false);
+    expect((await store.getScheduledTestInviteByShareCode(test.id, members[1])).access.isGroupMember).toBe(true);
+  });
+
+  it("needs the creator's approval before a non-member can take the test from its link", async () => {
+    const test = await create("standard", { participantGroupIds: ["a"], startsAt: new Date(epoch + 3_600_000).toISOString() });
+
+    await store.requestScheduledTestAccessByShareCode({ shareCode: test.id, requesterId: members[4], requesterLabel: "User 4" });
+    const pending = (await persisted()).groupJoinRequests.find((request) => request.status === "pending")!;
+    expect(await store.listAvailableTestsForParticipant(members[4])).toEqual([]);
+
+    await store.resolveGroupJoinRequest({ adminIdentifier: owner, decision: "accept", requestId: pending.id });
+    expect((await store.getScheduledTestInviteByShareCode(test.id, members[4])).access.isGroupMember).toBe(true);
+    vi.setSystemTime(epoch + 3_600_000);
+    await store.saveTestParticipantSession({ testId: test.id, identifier: members[4], participantName: "User 4" });
+    expect((await store.getTestParticipantSession(test.id, members[4])).test.questions).toHaveLength(20);
+  });
+});
+
+describe("changing a recurring test's remaining instances", () => {
+  it("adds and removes only unlaunched instances and lists finished ones for results", async () => {
+    const week = 7 * 86_400_000;
+    await store.createScheduledTestsBatch([0, 1, 2].map((index) => ({
+      actorIdentifier: owner, createdBy: "owner", title: "Weekly", participantGroupIds: ["a"], participantIds: [],
+      poolId: "pool", questionCount: 20, durationMinutes: 5, startsAt: new Date(epoch + 60_000 + index * week).toISOString(),
+    })));
+    const seriesId = (await persisted()).scheduledTests[0].seriesId!;
+    const resize = (remaining: number) => store.resizeScheduledTestSeries({ actorIdentifier: owner, createdBy: "owner", remaining, seriesId });
+    const startsAt = async () => (await persisted()).scheduledTests.map((test) => (Date.parse(test.startsAt) - epoch - 60_000) / week).sort();
+
+    vi.setSystemTime(epoch + week / 2);
+    await resize(4);
+    expect(await startsAt()).toEqual([0, 1, 2, 3, 4]);
+    await resize(1);
+    expect(await startsAt()).toEqual([0, 1]);
+    await expect(resize(11)).rejects.toThrow("between 1 and 10");
+
+    const first = (await persisted()).scheduledTests.find((test) => Date.parse(test.startsAt) === epoch + 60_000)!;
+    const results = await store.getTestResults({ actorId: "owner", participantIdentifier: owner, testId: first.id });
+    expect(results.seriesInstances).toEqual([{ position: 1, startsAt: first.startsAt, testId: first.id, total: 2 }]);
+  });
+});
+
 describe("versioned test sessions", () => {
   it("opens Standard entry at T-1 minute but withholds questions until a named participant reaches T", async () => {
     const test = await create();

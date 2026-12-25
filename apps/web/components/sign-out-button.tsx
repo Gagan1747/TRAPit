@@ -3,6 +3,8 @@
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 
+import { announceSessionUser } from "../lib/session-sync";
+
 type SignOutButtonProps = {
   className?: string;
   onSignedOut?: () => void;
@@ -19,6 +21,7 @@ export function SignOutButton({ className = "button-secondary", onSignedOut }: S
       await fetch("/api/auth/sign-out", {
         method: "POST",
       });
+      announceSessionUser(null);
       onSignedOut?.();
       router.push("/sign-in");
       router.refresh();

@@ -1,6 +1,6 @@
+// "trapit-pro-max" is shown to users as Pro; the id is kept so stored upgrades and payments keep working.
 export const NORMAL_USER_CATEGORIES = [
   "trapit-normal",
-  "trapit-pro",
   "trapit-pro-max",
 ] as const;
 
@@ -16,7 +16,7 @@ export type NormalUserCategoryDefinition = {
     create: boolean;
     join: boolean;
     manage: boolean;
-    maxPaymentEnabledGroups: number;
+    maxCreatedGroups: number;
   };
   home: boolean;
   label: string;
@@ -41,13 +41,13 @@ export const defaultNormalUserCategory: NormalUserCategory = "trapit-normal";
 export const normalUserCategoryDefinitions: Record<NormalUserCategory, NormalUserCategoryDefinition> = {
   "trapit-normal": {
     apportion: {
-      maxServicesPerAddress: 0,
+      maxServicesPerAddress: 2,
     },
     group: {
       create: true,
       join: true,
       manage: true,
-      maxPaymentEnabledGroups: 0,
+      maxCreatedGroups: 2,
     },
     home: true,
     label: "TRAPit normal users",
@@ -62,34 +62,7 @@ export const normalUserCategoryDefinitions: Record<NormalUserCategory, NormalUse
       addQuestion: true,
       maxQuestionsPerPool: null,
       maxQuestionPools: Number.MAX_SAFE_INTEGER,
-      maxScheduledTestsPerMonth: 0,
-      maxSelfTestsPerMonth: 0,
-    },
-  },
-  "trapit-pro": {
-    apportion: {
-      maxServicesPerAddress: 4,
-    },
-    group: {
-      create: true,
-      join: true,
-      manage: true,
-      maxPaymentEnabledGroups: 4,
-    },
-    home: true,
-    label: "TRAPit Pro users",
-    poll: {
-      addQuestion: true,
-      maxOpenPollsPerMonth: 0,
-      schedule: true,
-      shareOpenToAll: false,
-      shareWithGroups: true,
-    },
-    test: {
-      addQuestion: true,
-      maxQuestionsPerPool: null,
-      maxQuestionPools: Number.MAX_SAFE_INTEGER,
-      maxScheduledTestsPerMonth: 4,
+      maxScheduledTestsPerMonth: 2,
       maxSelfTestsPerMonth: 0,
     },
   },
@@ -101,13 +74,13 @@ export const normalUserCategoryDefinitions: Record<NormalUserCategory, NormalUse
       create: true,
       join: true,
       manage: true,
-      maxPaymentEnabledGroups: 10,
+      maxCreatedGroups: Number.MAX_SAFE_INTEGER,
     },
     home: true,
-    label: "TRAPit Pro Max users",
+    label: "TRAPit Pro users",
     poll: {
       addQuestion: true,
-      maxOpenPollsPerMonth: 10,
+      maxOpenPollsPerMonth: Number.MAX_SAFE_INTEGER,
       schedule: true,
       shareOpenToAll: true,
       shareWithGroups: true,
@@ -127,8 +100,8 @@ export const normalUserCategoryLabels: Record<NormalUserCategory, string> = Obje
 ) as Record<NormalUserCategory, string>;
 
 export function resolveNormalUserCategory(value: unknown, fallback: NormalUserCategory = defaultNormalUserCategory): NormalUserCategory {
-  if (value === "trapit-pro-limited") {
-    return "trapit-pro";
+  if (value === "trapit-pro-limited" || value === "trapit-pro") {
+    return "trapit-pro-max";
   }
 
   return typeof value === "string" && NORMAL_USER_CATEGORIES.includes(value as NormalUserCategory)

@@ -1,7 +1,7 @@
 "use client";
 
 import { APPORTION_NEW_DURATION_MINUTES, getApportionServiceLimit, getApportionWeeklyIntervals, participantIdentifiersMatch, resolveApportionDailySchedule, type AppointmentLocation, type ApportionDailyHours, type ApportionProviderSettings, type ApportionService, type ApportionWeeklyInterval } from "@trapit/testing";
-import { ArrowLeft, ArrowRight, Check, ChevronLeft, ChevronRight, Copy, ExternalLink, Plus, QrCode, Save, Search, Unlink, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check, ChevronLeft, ChevronRight, Copy, Plus, QrCode, Save, Search, Unlink, X } from "lucide-react";
 import { useEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
 import QRCode from "qrcode";
 import type { ApportionPanelInput, getApportionPanel } from "../lib/apportion-directory";
@@ -39,7 +39,6 @@ export function BusinessBookingLink({ business, actions = false }: { business: B
       <button aria-label={copied ? "Booking link copied" : "Copy booking link"} className="button-secondary small-button icon-button" title="Copy booking link" type="button" onClick={() => {
         void navigator.clipboard.writeText(new URL(path, window.location.origin).href).then(() => { setCopied(true); setError(null); }).catch(() => setError("Unable to copy the booking link."));
       }}>{copied ? <Check aria-hidden="true" className="apportion-action-icon" /> : <Copy aria-hidden="true" className="apportion-action-icon" />}</button>
-      <a aria-label="Open booking page" className="button-secondary small-button icon-button" href={path} target="_blank" rel="noreferrer" title="Open booking page"><ExternalLink aria-hidden="true" className="apportion-action-icon" /></a>
       {qr ? <a aria-label="Download QR code" className="button-secondary small-button icon-button" download="trapit-apportion-qr.png" href={qr} title="Download QR code"><QrCode aria-hidden="true" className="apportion-action-icon" /></a>
         : <button aria-label="QR code unavailable" className="button-secondary small-button icon-button" disabled title={error || "Generating QR code..."} type="button"><QrCode aria-hidden="true" className="apportion-action-icon" /></button>}
     </div> : null}

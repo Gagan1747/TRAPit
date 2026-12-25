@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 
 import { getCognitoErrorMessage, requestPasswordReset } from "../../../../lib/cognito";
+import { otpCooldownResponse, releaseOtpSend, reserveOtpSend } from "../../../../lib/otp-cooldown";
 
 export async function POST(request: Request) {
   try {
@@ -16,7 +17,13 @@ export async function POST(request: Request) {
       );
     }
 
-    const result = await requestPasswordReset(phoneNumber);
+    const waitSeconds = reserveOtpSend(phoneNumber);
+    if (waitSeconds) return otpCooldownResponse(waitSeconds);
+
+    const result = await requestPasswordReset(phoneNumber).catch((error: unknown) => {
+      releaseOtpSend(phoneNumber);
+      throw error;
+    });
 
     return NextResponse.json({
       deliveryDestination: result.CodeDeliveryDetails?.Destination ?? null,

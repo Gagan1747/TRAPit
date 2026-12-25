@@ -75,8 +75,8 @@ export type ApportionDirectory = {
 };
 
 export function getApportionServiceLimit(category: string) {
-  return category === "trapit-pro-max" ? 10
-    : category === "trapit-pro" || category === "trapit-pro-limited" ? 4 : 0;
+  if (category === "trapit-pro-max" || category === "trapit-pro" || category === "trapit-pro-limited") return 10;
+  return category === "trapit-normal" ? 2 : 0;
 }
 
 export function getApportionBookableServices(business: ApportionBusiness, category: string, locationId?: string) {

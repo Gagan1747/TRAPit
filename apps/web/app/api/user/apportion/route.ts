@@ -8,6 +8,7 @@ import { resolveAppointmentLocationSchedule, validateAppointmentLocationSlot } f
 import { cancelApportionAppointment, listApportionAppointmentsForActor, listApportionAppointmentsForRequester, listApportionInvitationsForActor, listApportionNotificationsForActor, updateApportionAppointment } from "../../../../lib/apportion-store";
 import { getWhatsAppNotificationPreference, setWhatsAppNotificationPreference } from "../../../../lib/notification-store";
 import { publishWorkspaceEvent } from "../../../../lib/realtime-events";
+import { withBusinessImageUrls } from "../../../../lib/apportion-images";
 import { dispatchDueScheduledTestWhatsAppReminders, getOrCreateWorkspaceAppointmentShareCode, getWorkspaceBranding, listParticipants, listWorkspaceAppointmentBusinesses } from "../../../../lib/testing-store";
 import { getWorkspaceActor, type WorkspaceActor } from "../../../../lib/workspace-actor";
 
@@ -100,7 +101,7 @@ async function buildApportionDashboardPayload(actor: WorkspaceActor & { identifi
     appointmentOperatingHoursById,
     appointmentShareCode,
     appointments,
-    availableBusinesses,
+    availableBusinesses: withBusinessImageUrls(availableBusinesses),
     invitations,
     ownerAppointments,
     ownerOperatingHoursByIdentifier,
@@ -125,7 +126,7 @@ export async function GET(request: Request) {
     return NextResponse.json({ appointments: mine });
   }
   if (url.searchParams.has("businessSearch")) {
-    return NextResponse.json({ businesses: await listWorkspaceAppointmentBusinesses(url.searchParams.get("businessSearch") ?? "") });
+    return NextResponse.json({ businesses: withBusinessImageUrls(await listWorkspaceAppointmentBusinesses(url.searchParams.get("businessSearch") ?? "")) });
   }
   if (url.searchParams.get("notifications") === "1") {
     void dispatchDueScheduledTestWhatsAppReminders?.();

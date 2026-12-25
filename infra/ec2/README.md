@@ -206,6 +206,8 @@ Set `TRAPIT_COOKIE_DOMAIN=trapit.in` when both `trapit.in` and `www.trapit.in` p
 
 One common EC2 approach is to attach an IAM role to the instance instead of storing AWS keys in env files.
 
+To receive WhatsApp replies (shown in Super Admin Manage Upgrades), also set `WHATSAPP_APP_SECRET` (Meta app dashboard → App settings → Basic) and `WHATSAPP_WEBHOOK_VERIFY_TOKEN` (any long random value). In Meta → WhatsApp → Configuration, set the callback URL to `https://trapit.in/api/webhooks/whatsapp` with the same verify token and subscribe to the `messages` field. Without the app secret every incoming message is rejected with HTTP 503.
+
 If you want poll responses shared across web devices and public QR sessions, switch the poll store to DynamoDB instead:
 
 ```bash
@@ -416,6 +418,8 @@ export TRAPIT_BACKUP_S3_URI=s3://YOUR_BUCKET/trapit/testing-workspace
 ```
 
 When `TRAPIT_BACKUP_S3_URI` is set, each validated local backup is also uploaded to S3.
+
+Poll question pictures live in `poll-images/` inside the data directory. The backup script copies them to `/var/backups/trapit/poll-images/` (and syncs them to S3 when configured); copy that folder back into the data directory when restoring on a new server.
 
 Do not keep production data in `/var/www/trapit/apps/web/data/testing-workspace.json` after migration. That file lives inside the repo checkout and can be replaced during future updates.
 

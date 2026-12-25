@@ -1,15 +1,29 @@
 "use client";
 
-import { type ScheduledPoll } from "@trapit/testing";
+import { POLL_REPORT_REASONS, type ScheduledPoll } from "@trapit/testing";
+import { ArrowDown, ArrowUp } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 
 import { formatShortDateTime } from "../lib/date-format";
 import { resolvePollLinkDestination } from "../lib/link-destination";
+import { useSwipeNavigation } from "../lib/use-swipe-navigation";
 
 function shareCodeFromPath(path: string) {
   return decodeURIComponent(path.split("/").pop() ?? "");
 }
+
+type PollResultSummary = {
+  imageUrl?: string | null;
+  // Votes per option, or rank points per option for ordering questions.
+  optionSelectionCounts: number[];
+  options: string[];
+  prompt: string;
+  questionId: string;
+  questionType?: "objective" | "ordering";
+  topic: string;
+  totalResponses: number;
+};
 
 type PublicPollResponse = {
   access?: {
@@ -37,11 +51,15 @@ type PublicPollResponse = {
     maskedIdentifier: string | null;
   };
   hasSubmitted: boolean;
+  hiddenQuestionCount?: number;
+  isCreator?: boolean;
   poll: ScheduledPoll;
   questions: Array<{
     id: string;
+    imageUrl?: string | null;
     options: string[];
     prompt: string;
+    questionType?: "objective" | "ordering";
     topic: string;
   }>;
   seriesResults: Array<{
@@ -49,17 +67,10 @@ type PublicPollResponse = {
     label: string;
     pollId: string;
     startsAt: string;
-    summary: PublicPollResponse["summary"];
+    summary: PollResultSummary[];
     totalResponses: number | null;
   }>;
-  summary: Array<{
-    optionSelectionCounts: number[];
-    options: string[];
-    prompt: string;
-    questionId: string;
-    topic: string;
-    totalResponses: number;
-  }>;
+  summary: PollResultSummary[];
   totalResponses: number | null;
 };
 
@@ -102,7 +113,9 @@ type UserPollWorkspaceProps = {
 
 function PollWorkspace({ accessRequestPath, invitePath = "/poll", loadPath, storageKey, submitPath }: PollWorkspaceProps) {
   const router = useRouter();
-  const [answers, setAnswers] = useState<Record<string, number | undefined>>({});
+  const [answers, setAnswers] = useState<Record<string, number | number[] | undefined>>({});
+  const [reportTarget, setReportTarget] = useState<{ questionId: string; reason: string } | null>(null);
+  const [reportMessage, setReportMessage] = useState<string | null>(null);
   const [currentQuestionIndex, setCurrentQuestionIndex] = useState(0);
   const [isDetailsExpanded, setIsDetailsExpanded] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -118,7 +131,7 @@ function PollWorkspace({ accessRequestPath, invitePath = "/poll", loadPath, stor
       ? payload.questions[currentQuestionIndex]
       : null;
   const answeredCount = payload
-    ? payload.questions.filter((question) => typeof answers[question.id] === "number").length
+    ? payload.questions.filter((question) => answers[question.id] !== undefined).length
     : 0;
   const pollTopicLabel = payload
     ? Array.from(
@@ -135,11 +148,21 @@ function PollWorkspace({ accessRequestPath, invitePath = "/poll", loadPath, stor
     && payload.poll.openPollRequiresRegistration
     && !payload.actor.isRegistered,
   );
-  const selectedSeriesResult = payload?.seriesResults.find((result) => result.pollId === selectedResultPollId)
-    ?? payload?.seriesResults[payload.seriesResults.length - 1]
-    ?? null;
+  // The creator watches the running instance of a repeating poll by default; others see the latest completed one.
+  const showsLiveInstance = Boolean(payload?.isCreator && payload.poll.status === "live");
+  const selectedSeriesResult = selectedResultPollId === "current"
+    ? null
+    : payload?.seriesResults.find((result) => result.pollId === selectedResultPollId)
+      ?? (showsLiveInstance ? null : payload?.seriesResults[payload.seriesResults.length - 1] ?? null);
   const visibleSummary = selectedSeriesResult?.summary ?? payload?.summary ?? [];
   const canShowResults = Boolean(selectedSeriesResult || payload?.canViewResults);
+  const resultPollId = selectedSeriesResult?.pollId ?? payload?.poll.id;
+  const canReport = Boolean(
+    payload
+    && !payload.isCreator
+    && payload.actor.isRegistered
+    && (selectedSeriesResult || (payload.hasSubmitted && payload.poll.status === "completed")),
+  );
   const signInPath = `/sign-in?redirect=${encodeURIComponent(invitePath)}`;
   const signUpPath = `/sign-up?redirect=${encodeURIComponent(invitePath)}`;
 
@@ -264,7 +287,7 @@ function PollWorkspace({ accessRequestPath, invitePath = "/poll", loadPath, stor
     }
 
     const unansweredQuestion = payload.questions.find(
-      (question) => typeof answers[question.id] !== "number",
+      (question) => answers[question.id] === undefined,
     );
 
     if (unansweredQuestion) {
@@ -305,12 +328,48 @@ function PollWorkspace({ accessRequestPath, invitePath = "/poll", loadPath, stor
     }
   }
 
-  function handleSelectAnswer(questionId: string, optionIndex: number) {
+  function handleSelectAnswer(questionId: string, answer: number | number[]) {
     setAnswers((currentAnswers) => ({
       ...currentAnswers,
-      [questionId]: optionIndex,
+      [questionId]: answer,
     }));
     setFeedback(null);
+  }
+
+  // Ranks start in the listed order; nothing counts until the voter moves an option or confirms.
+  function currentRanking(question: PublicPollResponse["questions"][number]) {
+    const saved = answers[question.id];
+    return Array.isArray(saved) ? saved : question.options.map((_, index) => index);
+  }
+
+  function moveRankedOption(question: PublicPollResponse["questions"][number], position: number, direction: -1 | 1) {
+    const order = [...currentRanking(question)];
+    const target = position + direction;
+    if (target < 0 || target >= order.length) return;
+    [order[position], order[target]] = [order[target], order[position]];
+    handleSelectAnswer(question.id, order);
+  }
+
+  async function submitReport() {
+    if (!reportTarget || !resultPollId) return;
+    setReportMessage(null);
+    try {
+      await readJson(await fetch(`/api/user/polls/${encodeURIComponent(resultPollId)}/report`, {
+        body: JSON.stringify(reportTarget),
+        headers: { "Content-Type": "application/json" },
+        method: "POST",
+      }));
+      const hide = (summary: PollResultSummary[]) => summary.filter((entry) => entry.questionId !== reportTarget.questionId);
+      setPayload((current) => current ? {
+        ...current,
+        seriesResults: current.seriesResults.map((result) => ({ ...result, summary: hide(result.summary) })),
+        summary: hide(current.summary),
+      } : current);
+      setReportTarget(null);
+      setReportMessage("Question reported. It stays hidden until the poll creator reviews it.");
+    } catch (error) {
+      setReportMessage(error instanceof Error ? error.message : "Unable to report this question.");
+    }
   }
 
   function goToPreviousQuestion() {
@@ -326,6 +385,8 @@ function PollWorkspace({ accessRequestPath, invitePath = "/poll", loadPath, stor
     setCurrentQuestionIndex((currentIndex) => Math.min(currentIndex + 1, Math.max(payload.questions.length - 1, 0)));
     setFeedback(null);
   }
+
+  const swipeRef = useSwipeNavigation({ onNext: goToNextQuestion, onPrevious: goToPreviousQuestion });
 
   return (
     <main className="page-shell">
@@ -410,7 +471,7 @@ function PollWorkspace({ accessRequestPath, invitePath = "/poll", loadPath, stor
                 </article>
 
                 {activeQuestion ? (
-                  <article className="question-card" key={activeQuestion.id}>
+                  <article className="question-card" key={activeQuestion.id} ref={swipeRef}>
                     <div className="question-head">
                       <strong>{activeQuestion.prompt}</strong>
                       {activeQuestion.topic ? <span className="status-chip warning">{activeQuestion.topic}</span> : null}
@@ -418,19 +479,43 @@ function PollWorkspace({ accessRequestPath, invitePath = "/poll", loadPath, stor
                     <p className="muted-text">
                       Question {currentQuestionIndex + 1} of {payload.questions.length}
                     </p>
-                    <div className="selection-grid">
-                      {activeQuestion.options.map((option, optionIndex) => (
-                        <label className="role-option" key={`${activeQuestion.id}-${optionIndex}`}>
-                          <input
-                            checked={answers[activeQuestion.id] === optionIndex}
-                            name={`poll-question-${activeQuestion.id}`}
-                            type="radio"
-                            onChange={() => handleSelectAnswer(activeQuestion.id, optionIndex)}
-                          />
-                          <span>{option}</span>
-                        </label>
-                      ))}
-                    </div>
+                    {activeQuestion.imageUrl ? (
+                      <div className="question-image-container">
+                        <img alt={`Question ${currentQuestionIndex + 1} illustration`} className="question-illustration-image" src={activeQuestion.imageUrl} />
+                      </div>
+                    ) : null}
+                    {activeQuestion.questionType === "ordering" ? (
+                      <div className="selection-grid">
+                        <p className="muted-text">Rank the options from your first choice to your last using the arrows, then confirm.</p>
+                        {currentRanking(activeQuestion).map((optionIndex, position) => (
+                          <div className="role-option ordering-option" key={`${activeQuestion.id}-${optionIndex}`}>
+                            <span className="ordering-position">{position + 1}.</span>
+                            <span className="ordering-text">{activeQuestion.options[optionIndex]}</span>
+                            <span className="ordering-controls">
+                              <button aria-label={`Move ${activeQuestion.options[optionIndex]} up`} className="button-secondary icon-button" disabled={position === 0} type="button" onClick={() => moveRankedOption(activeQuestion, position, -1)}><ArrowUp aria-hidden="true" /></button>
+                              <button aria-label={`Move ${activeQuestion.options[optionIndex]} down`} className="button-secondary icon-button" disabled={position === activeQuestion.options.length - 1} type="button" onClick={() => moveRankedOption(activeQuestion, position, 1)}><ArrowDown aria-hidden="true" /></button>
+                            </span>
+                          </div>
+                        ))}
+                        <button className={answers[activeQuestion.id] !== undefined ? "button" : "button-secondary"} type="button" onClick={() => handleSelectAnswer(activeQuestion.id, currentRanking(activeQuestion))}>
+                          {answers[activeQuestion.id] !== undefined ? "Order confirmed" : "Confirm this order"}
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="selection-grid">
+                        {activeQuestion.options.map((option, optionIndex) => (
+                          <label className="role-option" key={`${activeQuestion.id}-${optionIndex}`}>
+                            <input
+                              checked={answers[activeQuestion.id] === optionIndex}
+                              name={`poll-question-${activeQuestion.id}`}
+                              type="radio"
+                              onChange={() => handleSelectAnswer(activeQuestion.id, optionIndex)}
+                            />
+                            <span>{option}</span>
+                          </label>
+                        ))}
+                      </div>
+                    )}
                     <div className="inline-actions">
                       {currentQuestionIndex > 0 ? (
                         <button
@@ -602,9 +687,10 @@ function PollWorkspace({ accessRequestPath, invitePath = "/poll", loadPath, stor
                   <label htmlFor="poll-result-instance">Completed instance</label>
                   <select
                     id="poll-result-instance"
-                    value={selectedSeriesResult?.pollId ?? ""}
+                    value={selectedSeriesResult?.pollId ?? "current"}
                     onChange={(event) => setSelectedResultPollId(event.target.value)}
                   >
+                    {showsLiveInstance ? <option value="current">Current instance (live)</option> : null}
                     {payload.seriesResults.map((result) => (
                       <option key={result.pollId} value={result.pollId}>
                         {result.label} - {formatShortDateTime(result.startsAt)}
@@ -613,34 +699,48 @@ function PollWorkspace({ accessRequestPath, invitePath = "/poll", loadPath, stor
                   </select>
                 </div>
               ) : null}
-              {!canShowResults && payload.poll.seriesId && payload.hasSubmitted ? (
-                <p className="muted-text">Results available after this cycle ends.</p>
-              ) : !payload.canViewResults && payload.hasSubmitted && !payload.actor.isRegistered ? (
+              {!canShowResults && payload.hasSubmitted && !payload.actor.isRegistered ? (
                 <p className="muted-text">
                   Your anonymous response was recorded. Results are only shown to the poll creator and registered participants who responded.
                 </p>
-              ) : !payload.canViewResults && payload.actor.isRegistered ? (
+              ) : !canShowResults && payload.poll.status !== "completed" ? (
                 <p className="muted-text">
-                  Results become visible here after you submit as a registered participant, or immediately if you are the poll creator.
+                  {payload.poll.seriesId ? "Results will be available after this instance ends." : "Results will be available after this poll ends."}
+                </p>
+              ) : !canShowResults && payload.actor.isRegistered ? (
+                <p className="muted-text">Only people who voted in this poll can see its results.</p>
+              ) : null}
+              {canShowResults && payload.hiddenQuestionCount ? (
+                <p className="muted-text">
+                  {payload.hiddenQuestionCount} reported question{payload.hiddenQuestionCount === 1 ? " is" : "s are"} hidden. Review reports in the Question Pool on the Polls tab.
                 </p>
               ) : null}
+              {reportMessage ? <p className="muted-text" role="status">{reportMessage}</p> : null}
               {canShowResults ? (
                 <div className="question-list">
-                  {visibleSummary.map((question) => (
+                  {visibleSummary.map((question) => {
+                    const ordering = question.questionType === "ordering";
+                    const totalPoints = question.optionSelectionCounts.reduce((total, value) => total + value, 0);
+                    const highestCount = Math.max(0, ...question.optionSelectionCounts);
+
+                    return (
                     <article className="question-card" key={`summary-${question.questionId}`}>
                       <div className="question-head">
                         <strong>{question.prompt}</strong>
                         {question.topic ? <span className="status-chip warning">{question.topic}</span> : null}
                       </div>
-                      <p className="muted-text">Responses: {question.totalResponses}</p>
+                      {question.imageUrl ? (
+                        <div className="question-image-container">
+                          <img alt="Question illustration" className="question-illustration-image" loading="lazy" src={question.imageUrl} />
+                        </div>
+                      ) : null}
+                      <p className="muted-text">Responses: {question.totalResponses}{ordering ? " · ranked by points" : ""}</p>
                       <div className="poll-result-chart" role="list" aria-label={`${question.prompt} response distribution`}>
                         {question.options.map((option, optionIndex) => {
                           const count = question.optionSelectionCounts[optionIndex] ?? 0;
-                          const highestCount = Math.max(0, ...question.optionSelectionCounts);
                           const isHighestOption = highestCount > 0 && count === highestCount;
-                          const percentage = question.totalResponses
-                            ? Math.round((count / question.totalResponses) * 100)
-                            : 0;
+                          const total = ordering ? totalPoints : question.totalResponses;
+                          const percentage = total ? Math.round((count / total) * 100) : 0;
 
                           return (
                             <div className={`poll-result-row${isHighestOption ? " poll-result-row-highest" : ""}`} key={`${question.questionId}-summary-${optionIndex}`} role="listitem">
@@ -650,7 +750,7 @@ function PollWorkspace({ accessRequestPath, invitePath = "/poll", loadPath, stor
                                   {isHighestOption ? <span className="status-chip success">Highest</span> : null}
                                 </span>
                                 <span className="poll-result-meta">
-                                  {count} vote{count === 1 ? "" : "s"} ({percentage}%)
+                                  {count} {ordering ? "point" : "vote"}{count === 1 ? "" : "s"} ({percentage}%)
                                 </span>
                               </div>
                               <div className="poll-result-bar-track" aria-hidden="true">
@@ -660,8 +760,29 @@ function PollWorkspace({ accessRequestPath, invitePath = "/poll", loadPath, stor
                           );
                         })}
                       </div>
+                      {canReport ? (
+                        reportTarget?.questionId === question.questionId ? (
+                          <div className="inline-actions">
+                            <label htmlFor={`report-reason-${question.questionId}`}>Report as</label>
+                            <select
+                              id={`report-reason-${question.questionId}`}
+                              value={reportTarget.reason}
+                              onChange={(event) => setReportTarget({ questionId: question.questionId, reason: event.target.value })}
+                            >
+                              {POLL_REPORT_REASONS.map((reason) => <option key={reason} value={reason}>{reason}</option>)}
+                            </select>
+                            <button className="button small-button" type="button" onClick={() => void submitReport()}>Send report</button>
+                            <button className="button-secondary small-button" type="button" onClick={() => setReportTarget(null)}>Cancel</button>
+                          </div>
+                        ) : (
+                          <div className="inline-actions">
+                            <button className="button-secondary small-button" type="button" onClick={() => setReportTarget({ questionId: question.questionId, reason: POLL_REPORT_REASONS[0] })}>Report question</button>
+                          </div>
+                        )
+                      ) : null}
                     </article>
-                  ))}
+                    );
+                  })}
                 </div>
               ) : null}
             </div>

@@ -12,18 +12,18 @@ import {
   getApportionWeeklyIntervals,
   getApportionServiceLimit,
   formatElapsedTime,
+  formatTestSeriesLabel,
+  getTestSeriesTitle,
+  summarizeTestSeries,
   getCorrectOptionIndexes,
   getQuestionType,
   getScheduledTestEndTime,
-  GROUP_PAYMENT_COMMITMENT_MAX_LENGTH,
-  GROUP_PAYMENT_DEFAULT_COMMITMENT,
   MAX_OPTION_COUNT,
   MIN_OPTION_COUNT,
   POLL_SERIES_INSTANCE_COUNT,
   resolveApportionDailySchedule,
   type GroupJoinRequest,
   type GroupMembershipRecord,
-  type GroupMonthlyPaymentRecord,
   type GameLeaderboardEntry,
   type AppointmentDateHoursOverride,
   type AppointmentDailyHours,
@@ -31,12 +31,11 @@ import {
   type ApportionWeeklyInterval,
   type ObjectiveQuestion,
   type PollBulkImportPreview,
-  type PollQuestionDraft,
   type PersistentPollQuestion,
   type PollParticipantType,
   type PollRecurrenceFrequency,
   type ScheduledPoll,
-  validatePollQuestionDraft,
+  hasOpenPollReport,
   validateQuestionDraft,
   type BulkImportPreview,
   type ParticipantGroup,
@@ -53,7 +52,7 @@ import {
 import { Fragment, type DragEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { usePathname } from "next/navigation";
-import { ArrowLeft, ArrowRight, Check, Copy, ExternalLink, LoaderCircle, QrCode, Trash2, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check, Copy, LoaderCircle, QrCode, Trash2, X } from "lucide-react";
 import QRCode from "qrcode";
 import { readJsonResponse } from "../lib/read-json-response";
 import { createRefreshQueue } from "../lib/refresh-queue";
@@ -61,18 +60,17 @@ import { buildApportionBookingPath } from "../lib/apportion-booking-path";
 import { createBusinessBookingQrCode } from "../lib/business-booking-qr";
 import { buildGroupInvitePath, slugifyGroupName } from "../lib/group-invite-path";
 
-import { formatGroupTimestamp, formatShortDate, formatShortDateTime, formatShortDateTimeIst } from "../lib/date-format";
+import { formatGroupTimestamp, formatShortDate, formatShortDateTime } from "../lib/date-format";
 import { formatPhoneNumberForDisplay } from "../lib/privacy";
 import { type JoinTarget } from "../lib/link-destination";
 import { GroupJoinModal } from "./group-join-modal";
 import { SearchTestModal } from "./search-test-modal";
-import { UnregisteredUsersModal } from "./unregistered-users-modal";
-import { WhatsAppInboxDrawer } from "./whatsapp-inbox-drawer";
-import { MyAppointmentsDrawer } from "./my-appointments-drawer";
+import { TestSeriesDrawer, type EditableTestSeries } from "./test-series-drawer";
+import { UnregisteredUserRows, type WhatsAppThreadSummary } from "./unregistered-user-rows";
+import { WhatsAppChatDrawer, type WhatsAppChatTarget } from "./whatsapp-chat-drawer";
 import { WORKSPACE_REFRESH_EVENT } from "./dashboard-welcome-link";
 import { AnswerStatusIndicator } from "./answer-status-indicator";
-import { ApportionAppointmentLog, type ApportionInvitation } from "./apportion-appointment-log";
-import { ApportionBusinessSearch } from "./apportion-business-search";
+import { PollQuestionPool } from "./poll-question-pool";
 import { ApportionRolePanel } from "./apportion-role-panel";
 import { AssessmentLogTable, type AssessmentLogRow } from "./assessment-log-table";
 import { BrowserPushPrompt, markNotificationPromptOpportunity } from "./browser-push-prompt";
@@ -111,6 +109,7 @@ Option D: Statistics`;
 const POLL_OCR_PROMPT = `convert the image/text to poll questions in the following format
 -add colon after question and each option
 -question and each option should be on separate lines
+-use 2 to 10 options labelled Option A to Option J
 -separate each poll question block with one blank line
 
 Example:
@@ -551,7 +550,6 @@ type UserDashboardResponse = {
     groupNames: string[];
     hasAttempt: boolean;
     id: string;
-    isLocked?: boolean;
     isSelfTest: boolean;
     participantGroupIds: string[];
     participantResult?: TestLeaderboardEntry;
@@ -559,6 +557,8 @@ type UserDashboardResponse = {
     poolId: string;
     poolName: string;
     questionCount: number;
+    repeatStepDays?: number | null;
+    seriesId?: string | null;
     questions: ObjectiveQuestion[];
     startsAt: string;
     status: ScheduledTest["status"];
@@ -678,7 +678,6 @@ type ApportionAppointment = {
 };
 
 type ApportionDashboardResponse = {
-  invitations?: ApportionInvitation[];
   appointmentOperatingHoursById?: Record<string, ApportionOwnerOperatingHours>;
   appointmentShareCode: string | null;
   appointments: ApportionAppointment[];
@@ -901,8 +900,6 @@ type SuperAdminCategoryManagementResponse = {
 type UpgradePrompt = {
   featureLabel: string;
   message: string;
-  showProButton?: boolean;
-  showProMaxButton?: boolean;
   targetCategory: NormalUserCategory | null;
 };
 
@@ -1230,79 +1227,6 @@ function isActiveApportionStatus(status: ApportionAppointment["currentStatus"]) 
   return status === "pending" || status === "present-in-person" || status === "pushed-back" || status === "delayed";
 }
 
-function getApportionStatusLabel(status: ApportionAppointment["currentStatus"]) {
-  switch (status) {
-    case "delayed":
-      return "Delayed";
-    case "present-in-person":
-      return "Move in";
-    case "done":
-      return "Done";
-    case "pushed-back":
-      return "Pending";
-    case "rejected":
-      return "Absent";
-    case "missed":
-      return "Missed";
-    case "cancelled":
-      return "Cancelled";
-    default:
-      return "Pending";
-  }
-}
-
-function getRequesterQueueStatusLabel(input: {
-  currentStatus: ApportionAppointment["currentStatus"];
-  queuePosition: number | null;
-  serviceDateKey: string;
-  startsAt: string;
-  queueExpiresAt?: string;
-}) {
-  if (!isActiveApportionStatus(input.currentStatus)) {
-    return {
-      helperText: null,
-      label: getApportionStatusLabel(input.currentStatus),
-    };
-  }
-
-  const now = new Date();
-  const startsAt = new Date(input.startsAt);
-  const serviceDateKey = input.serviceDateKey || (Number.isNaN(startsAt.getTime()) ? "" : getIstDateKey(startsAt));
-
-  const queueOpen = input.queueExpiresAt ? now.getTime() < new Date(input.queueExpiresAt).getTime() && serviceDateKey <= getIstDateKey(now) : serviceDateKey === getIstDateKey(now);
-  if (!queueOpen || Number.isNaN(startsAt.getTime()) || startsAt.getTime() > now.getTime()) {
-    return {
-      helperText: null,
-      label: "Scheduled",
-    };
-  }
-
-  if (input.queuePosition === 1) {
-    return {
-      helperText: null,
-      label: "Move in",
-    };
-  }
-
-  if (input.queuePosition === 2) {
-    return {
-      helperText: null,
-      label: "You are the next",
-    };
-  }
-
-  if (input.queuePosition !== null && input.queuePosition >= 3 && input.queuePosition <= 5) {
-    return {
-      helperText: null,
-      label: "Be present in person",
-    };
-  }
-
-  return {
-    helperText: null,
-    label: "Upcoming",
-  };
-}
 
 async function fileToDataUrl(file: File) {
   if (!file.type.startsWith("image/") || file.size > MAX_PROMOTIONAL_IMAGE_BYTES) {
@@ -1456,16 +1380,6 @@ type EditableGroupDraft = {
   shareCode: string | null;
 };
 
-type EditablePollScheduleDraft = PollQuestionDraft;
-
-function createEmptyPollScheduleDraft(): EditablePollScheduleDraft {
-  return {
-    options: ["", ""],
-    prompt: "",
-    topic: "",
-  };
-}
-
 const adminTestStatusPriority: Record<ScheduledTest["status"], number> = {
   live: 0,
   scheduled: 1,
@@ -1517,23 +1431,8 @@ function handleWorkspaceActionError(
   setFeedback(message);
 }
 
-function getSectionUpgradePrompt(
-  section: AdminWorkspaceSection,
-  currentCategory: NormalUserCategory,
-): UpgradePrompt | null {
-  const currentDefinition = normalUserCategoryDefinitions[currentCategory];
-
-  if (section === "schedule" && currentDefinition.test.maxScheduledTestsPerMonth <= 0) {
-    return {
-      featureLabel: "Scheduled tests",
-      message: "Upgrade to Pro or Pro max",
-      showProButton: true,
-      showProMaxButton: true,
-      targetCategory: "trapit-pro",
-    };
-  }
-
-  return null;
+function proUpgradePrompt(featureLabel: string): UpgradePrompt {
+  return { featureLabel, message: "Upgrade to Pro", targetCategory: "trapit-pro-max" };
 }
 
 function normalizeParticipantIdentifier(value: string) {
@@ -1788,21 +1687,20 @@ type AdminQuestionWorkspaceProps = {
   currentActorRole: "admin" | "user";
   currentAdminIdentifier: string | null;
   currentUserCategory: NormalUserCategory | null;
-  initialAppointmentId?: string;
-  initialApportionAction?: "appointments" | "business" | "search" | null;
   initialJoinTarget?: JoinTarget | null;
   initialOpenSection?: AdminWorkspaceSection;
   initialResultsMode?: AdminResultsMode;
+  // Renders only the Business Panel drawer, for use in place on the Bookings page.
+  businessPanelOnly?: { onClose: () => void };
   isSuperAdmin: boolean;
   previousSignInAt: string | null;
 };
 
 export function AdminQuestionWorkspace({
+  businessPanelOnly,
   currentActorRole,
   currentAdminIdentifier,
   currentUserCategory,
-  initialAppointmentId,
-  initialApportionAction,
   initialJoinTarget,
   initialOpenSection,
   initialResultsMode,
@@ -1812,7 +1710,6 @@ export function AdminQuestionWorkspace({
   const pathname = usePathname();
   const [joinTarget, setJoinTarget] = useState<JoinTarget | null>(initialJoinTarget ?? null);
   const [isSearchTestOpen, setIsSearchTestOpen] = useState(false);
-  const [isMyAppointmentsOpen, setIsMyAppointmentsOpen] = useState(initialApportionAction === "appointments");
   const [categoryAssignmentCategory, setCategoryAssignmentCategory] = useState<NormalUserCategory>(currentUserCategory ?? "trapit-normal");
   const [categoryAssignmentDurationMonths, setCategoryAssignmentDurationMonths] = useState<3 | 12>(3);
   const [categoryAssignmentIdentifier, setCategoryAssignmentIdentifier] = useState("");
@@ -1820,26 +1717,32 @@ export function AdminQuestionWorkspace({
   const [categoryManagement, setCategoryManagement] = useState<SuperAdminCategoryManagementResponse | null>(null);
   const [categoryManagementFeedback, setCategoryManagementFeedback] = useState<string | null>(null);
   const [isManageUpgradesPanelOpen, setIsManageUpgradesPanelOpen] = useState(false);
-  const [isUnregisteredUsersOpen, setIsUnregisteredUsersOpen] = useState(false);
-  const [isWhatsAppInboxOpen, setIsWhatsAppInboxOpen] = useState(false);
-  const [whatsAppInboxPhone, setWhatsAppInboxPhone] = useState<string | null>(null);
-  const [whatsAppUnreadByPhone, setWhatsAppUnreadByPhone] = useState<Array<{ phone: string; unreadCount: number }>>([]);
-  const refreshWhatsAppUnread = useCallback(async () => {
+  const [whatsAppChat, setWhatsAppChat] = useState<WhatsAppChatTarget | null>(null);
+  const [whatsAppThreads, setWhatsAppThreads] = useState<WhatsAppThreadSummary[]>([]);
+  const refreshWhatsAppThreads = useCallback(async () => {
     try {
       const response = await fetch("/api/admin/whatsapp-inbox", { cache: "no-store" });
       if (!response.ok) return;
-      const payload = (await response.json()) as { threads?: Array<{ phone: string; unreadCount: number }> };
-      setWhatsAppUnreadByPhone((payload.threads ?? []).filter((thread) => thread.unreadCount > 0));
+      const payload = (await response.json()) as { threads?: WhatsAppThreadSummary[] };
+      setWhatsAppThreads(payload.threads ?? []);
     } catch {
       // The unread indicator simply keeps its last value until the next poll.
     }
   }, []);
   useEffect(() => {
-    if (!isSuperAdmin) return;
-    void refreshWhatsAppUnread();
-    const timer = window.setInterval(() => void refreshWhatsAppUnread(), 30_000);
+    if (!isSuperAdmin || businessPanelOnly) return;
+    void refreshWhatsAppThreads();
+    const timer = window.setInterval(() => void refreshWhatsAppThreads(), 30_000);
     return () => window.clearInterval(timer);
-  }, [isSuperAdmin, refreshWhatsAppUnread]);
+  }, [isSuperAdmin, refreshWhatsAppThreads]);
+
+  function openWhatsAppChat(name: string, identifier: string) {
+    const digits = identifier.replace(/\D/g, "");
+    const thread = whatsAppThreads.find((entry) => entry.phone.slice(-10) === digits.slice(-10));
+    setWhatsAppChat({ name, phone: thread?.phone ?? (digits.length === 10 ? `91${digits}` : digits) });
+  }
+
+  const whatsAppUnreadTotal = whatsAppThreads.reduce((total, thread) => total + thread.unreadCount, 0);
   const [categorySearchQuery, setCategorySearchQuery] = useState("");
   const [categorySnapshot, setCategorySnapshot] = useState<UserCategorySnapshotResponse | null>(null);
   const [isUpgradePanelOpen, setIsUpgradePanelOpen] = useState(false);
@@ -1863,39 +1766,7 @@ export function AdminQuestionWorkspace({
   const [groupMemberSearchByGroupId, setGroupMemberSearchByGroupId] = useState<Record<string, string>>({});
   const [groupQrCodes, setGroupQrCodes] = useState<Record<string, string>>({});
   const [groupAttendanceOffsetByRecordId, setGroupAttendanceOffsetByRecordId] = useState<Record<string, number>>({});
-  const [groupPaymentOffsetByRecordId, setGroupPaymentOffsetByRecordId] = useState<Record<string, number>>({});
   const [groupIntroAdminPhoneByRecordId, setGroupIntroAdminPhoneByRecordId] = useState<Record<string, string>>({});
-  const [isPaymentsModalOpen, setIsPaymentsModalOpen] = useState(false);
-  const [payoutAccount, setPayoutAccount] = useState<{
-    linkedAccountId: string;
-    status: "created" | "onboarding" | "verified";
-    updatedAt: string;
-  } | null>(null);
-  const [isOnboardingPayout, setIsOnboardingPayout] = useState(false);
-  const [payoutFeedback, setPayoutFeedback] = useState<string | null>(null);
-  const [groupPaymentPromptGroup, setGroupPaymentPromptGroup] = useState<{
-    amountDraft: string;
-    commitmentDraft: string;
-    currentEnabled: boolean;
-    groupId: string;
-    groupName: string;
-  } | null>(null);
-  const [groupPaymentPromptFeedback, setGroupPaymentPromptFeedback] = useState<string | null>(null);
-  const [groupPayCommitPrompt, setGroupPayCommitPrompt] = useState<{
-    accepted: boolean;
-    amountInr: number;
-    groupName: string;
-    monthKey: string;
-    record: GroupMembershipRecord;
-    text: string;
-  } | null>(null);
-  const [groupPaymentDetail, setGroupPaymentDetail] = useState<{
-    groupName: string;
-    memberLabel: string;
-    monthLabel: string;
-    payment: GroupMonthlyPaymentRecord;
-  } | null>(null);
-  const [isProcessingGroupPaymentKey, setIsProcessingGroupPaymentKey] = useState<string | null>(null);
   const [isContactUsOpen, setIsContactUsOpen] = useState(false);
   const [isNotificationsModalOpen, setIsNotificationsModalOpen] = useState(false);
   const [whatsappNotificationsEnabled, setWhatsappNotificationsEnabled] = useState(true);
@@ -1918,7 +1789,6 @@ export function AdminQuestionWorkspace({
   const [apportionSlotCountsByShareCode, setApportionSlotCountsByShareCode] = useState<Record<string, Record<string, number>>>({});
   const [apportionDraftCards, setApportionDraftCards] = useState<ApportionDraftCard[]>([]);
   const [ownerApportionAppointments, setOwnerApportionAppointments] = useState<ApportionAppointment[]>([]);
-  const [apportionInvitations, setApportionInvitations] = useState<ApportionInvitation[]>([]);
   const [ownerOperatingHoursByIdentifier, setOwnerOperatingHoursByIdentifier] = useState<Record<string, ApportionOwnerOperatingHours>>({});
   const [appointmentOperatingHoursById, setAppointmentOperatingHoursById] = useState<Record<string, ApportionOwnerOperatingHours>>({});
   const [brandingFeedback, setBrandingFeedback] = useState<string | null>(null);
@@ -1928,8 +1798,7 @@ export function AdminQuestionWorkspace({
   const [brandingInstituteName, setBrandingInstituteName] = useState("");
   const [brandingProfileImageDataUrl, setBrandingProfileImageDataUrl] = useState<string | null>(null);
   const [brandingPromotionalImageDataUrls, setBrandingPromotionalImageDataUrls] = useState<string[]>([]);
-  const [isApportionAddAppointmentOpen, setIsApportionAddAppointmentOpen] = useState(false);
-  const [isApportionBusinessPanelOpen, setIsApportionBusinessPanelOpen] = useState(false);
+  const [isApportionBusinessPanelOpen, setIsApportionBusinessPanelOpen] = useState(Boolean(businessPanelOnly));
   const [isBrandingDragActive, setIsBrandingDragActive] = useState(false);
   const [businessAdvanceBookingWeeks, setBusinessAdvanceBookingWeeks] = useState("4");
   const [businessAppointmentQrCode, setBusinessAppointmentQrCode] = useState<string | null>(null);
@@ -1977,7 +1846,7 @@ export function AdminQuestionWorkspace({
   const [isSearchingGroups, setIsSearchingGroups] = useState(false);
   const [isSendingGroupRequest, setIsSendingGroupRequest] = useState<string | null>(null);
   const [leaderboards, setLeaderboards] = useState<TestLeaderboard[]>([]);
-  const [openSection, setOpenSection] = useState<AdminWorkspaceSection | null>(initialOpenSection ?? "history");
+  const [openSection, setOpenSection] = useState<AdminWorkspaceSection | null>(businessPanelOnly ? "apportion" : initialOpenSection ?? "history");
   const [outgoingGroupJoinRequests, setOutgoingGroupJoinRequests] = useState<GroupJoinRequest[]>([]);
   const [participantPolls, setParticipantPolls] = useState<ScheduledPoll[]>([]);
   const [availableGames, setAvailableGames] = useState<AvailableGameSummary[]>([]);
@@ -2005,16 +1874,12 @@ export function AdminQuestionWorkspace({
   const [pollImportText, setPollImportText] = useState("");
   const [pollQrCodes, setPollQrCodes] = useState<Record<string, string>>({});
   const [pollQuestions, setPollQuestions] = useState<PersistentPollQuestion[]>([]);
-  const [editingPollQuestionDraft, setEditingPollQuestionDraft] = useState<PollQuestionDraft | null>(null);
-  const [editingPollQuestionId, setEditingPollQuestionId] = useState<string | null>(null);
-  const [selectedPollQuestionIds, setSelectedPollQuestionIds] = useState<string[]>([]);
   const [editingScheduledPollId, setEditingScheduledPollId] = useState<string | null>(null);
   const [pollScheduleAnonymous, setPollScheduleAnonymous] = useState(false);
   const [pollScheduleGenerateQrCode, setPollScheduleGenerateQrCode] = useState(false);
   const [pollScheduleGroupIds, setPollScheduleGroupIds] = useState<string[]>([]);
   const [pollScheduleOpenRequiresRegistration, setPollScheduleOpenRequiresRegistration] = useState(false);
   const [pollScheduleParticipantType, setPollScheduleParticipantType] = useState<PollParticipantType>("registered");
-  const [pollScheduleTypedDrafts, setPollScheduleTypedDrafts] = useState<EditablePollScheduleDraft[]>([]);
   const [pollScheduleQuestionIds, setPollScheduleQuestionIds] = useState<string[]>([]);
   const [pollScheduleRepeat, setPollScheduleRepeat] = useState(false);
   const [pollScheduleCadence, setPollScheduleCadence] = useState<PollRecurrenceFrequency>("weekly");
@@ -2043,6 +1908,8 @@ export function AdminQuestionWorkspace({
   const [expandedOpenPollResultIds, setExpandedOpenPollResultIds] = useState<string[]>([]);
   const [collapsedTestResultIds, setCollapsedTestResultIds] = useState<string[]>([]);
   const [copiedLinkKey, setCopiedLinkKey] = useState<string | null>(null);
+  const [editingTestSeries, setEditingTestSeries] = useState<EditableTestSeries | null>(null);
+  const [testSeriesFeedback, setTestSeriesFeedback] = useState<string | null>(null);
   const [editingScheduledTestId, setEditingScheduledTestId] = useState<string | null>(null);
   const [scheduleDurationMinutes, setScheduleDurationMinutes] = useState("30");
   const [scheduleFeedback, setScheduleFeedback] = useState<string | null>(null);
@@ -2147,125 +2014,94 @@ export function AdminQuestionWorkspace({
     }
 
     try {
-      const brandingAndApportionPromise = Promise.allSettled([
+      // Each request renders as soon as it arrives, so a slow one never holds back the others.
+      const brandingAndApportion = Promise.allSettled([
         fetch("/api/admin/branding").then(readJson<BrandingResponse>),
         fetch("/api/user/apportion").then(readJson<ApportionDashboardResponse>),
-      ]);
-      const userDashboardBatchPromise = Promise.all([
-        fetch("/api/user/dashboard").then(readJson<UserDashboardResponse>),
-        currentActorRole === "user"
-          ? fetch("/api/admin/participants").then(readJson<ParticipantsResponse>)
-          : Promise.resolve<ParticipantsResponse | null>(null),
-        !isSuperAdmin
-          ? fetch("/api/user/category").then(readJson<UserCategorySnapshotResponse>).catch(() => null)
-          : Promise.resolve<UserCategorySnapshotResponse | null>(null),
-        isSuperAdmin
-          ? fetch("/api/admin/user-categories").then(readJson<SuperAdminCategoryManagementResponse>)
-          : Promise.resolve<SuperAdminCategoryManagementResponse | null>(null),
-      ]);
-      const roleBatchPromise = currentActorRole === "user"
-        ? Promise.all([
-            fetch("/api/admin/questions").then(readJson<QuestionApiResponse>),
-            fetch("/api/admin/pools").then(readJson<PoolsResponse>),
-            fetch("/api/admin/tests").then(readJson<ScheduledTestsResponse>),
-            fetch("/api/admin/polls").then(readJson<PollsResponse>).catch(() => ({ pollQuestions: [] as PersistentPollQuestion[], scheduledPolls: [] as ScheduledPoll[] })),
-          ])
-        : Promise.all([
-            fetch("/api/admin/questions").then(readJson<QuestionApiResponse>),
-            fetch("/api/admin/pools").then(readJson<PoolsResponse>),
-            fetch("/api/admin/participants").then(readJson<ParticipantsResponse>),
-            fetch("/api/admin/tests").then(readJson<ScheduledTestsResponse>),
-            fetch("/api/admin/history").then(readJson<HistoryResponse>),
-            fetch("/api/admin/polls").then(readJson<PollsResponse>),
-          ]);
-
-      const [brandingResult, apportionResult] = await brandingAndApportionPromise;
-
-      if (brandingResult.status === "fulfilled") {
-        setWorkspaceBranding(brandingResult.value.branding);
-        if (!isBrandingDraftDirtyRef.current) {
-          syncBrandingDraft(brandingResult.value.branding);
+      ]).then(([brandingResult, apportionResult]) => {
+        if (brandingResult.status === "fulfilled") {
+          setWorkspaceBranding(brandingResult.value.branding);
+          if (!isBrandingDraftDirtyRef.current) {
+            syncBrandingDraft(brandingResult.value.branding);
+          }
         }
-      }
-      if (apportionResult.status === "fulfilled") {
-        const apportionPayload = apportionResult.value;
-        const fallbackCode = brandingResult.status === "fulfilled" ? brandingResult.value.branding?.appointmentShareCode ?? null : null;
-        setBusinessAppointmentShareCode(apportionPayload.appointmentShareCode ?? fallbackCode);
-        setAvailableApportionBusinesses(apportionPayload.availableBusinesses ?? []);
-        setOwnerApportionAppointments(apportionPayload.ownerAppointments);
-        setApportionInvitations(apportionPayload.invitations ?? []);
-        setAppointmentOperatingHoursById(apportionPayload.appointmentOperatingHoursById ?? {});
-        setOwnerOperatingHoursByIdentifier(
-          normalizeOwnerOperatingHoursByIdentifier(apportionPayload.ownerOperatingHoursByIdentifier),
-        );
-        setRequesterApportionAppointments(apportionPayload.requesterAppointments);
-      } else if (brandingResult.status === "fulfilled") {
-        setBusinessAppointmentShareCode(brandingResult.value.branding?.appointmentShareCode ?? null);
-      }
+        if (apportionResult.status === "fulfilled") {
+          const apportionPayload = apportionResult.value;
+          const fallbackCode = brandingResult.status === "fulfilled" ? brandingResult.value.branding?.appointmentShareCode ?? null : null;
+          setBusinessAppointmentShareCode(apportionPayload.appointmentShareCode ?? fallbackCode);
+          setAvailableApportionBusinesses(apportionPayload.availableBusinesses ?? []);
+          setOwnerApportionAppointments(apportionPayload.ownerAppointments);
+          setAppointmentOperatingHoursById(apportionPayload.appointmentOperatingHoursById ?? {});
+          setOwnerOperatingHoursByIdentifier(
+            normalizeOwnerOperatingHoursByIdentifier(apportionPayload.ownerOperatingHoursByIdentifier),
+          );
+          setRequesterApportionAppointments(apportionPayload.requesterAppointments);
+        } else if (brandingResult.status === "fulfilled") {
+          setBusinessAppointmentShareCode(brandingResult.value.branding?.appointmentShareCode ?? null);
+        }
+      });
 
-      if (!options?.silent) {
-        setIsLoading(false);
-      }
-
-      const [userDashboardPayload, userParticipantsPayload, categorySnapshotPayload, categoryManagementPayload] =
-        await userDashboardBatchPromise;
-
-      setOutgoingGroupJoinRequests(userDashboardPayload.groupJoinRequests);
-      setAvailableGames(userDashboardPayload.availableGames);
-      setParticipantPolls(userDashboardPayload.availablePolls);
-      setParticipantTests(userDashboardPayload.availableTests);
-      setParticipantTestHistory(userDashboardPayload.history);
-      setOverallGamePoints(userDashboardPayload.overallGamePoints);
-      setCategorySnapshot(categorySnapshotPayload);
-      setCategoryManagement(categoryManagementPayload);
-
-      if (currentActorRole === "user") {
-        const [questionsPayload, poolsPayload, testsPayload, pollsPayload] =
-          await (roleBatchPromise as Promise<[QuestionApiResponse, PoolsResponse, ScheduledTestsResponse, PollsResponse]>);
-
-        setQuestions(questionsPayload.questions);
-        setPools(poolsPayload.pools);
-        setScheduledTests(testsPayload.scheduledTests);
-        setPollQuestions(pollsPayload.pollQuestions);
-        setScheduledPolls(pollsPayload.scheduledPolls);
-        setPoolCreationCapability(poolsPayload.creationCapability);
-        setParticipants(userParticipantsPayload?.participants ?? []);
-        setParticipantGroups(userParticipantsPayload?.participantGroups ?? []);
-        setGroupJoinRequests(userParticipantsPayload?.groupJoinRequests ?? []);
-        setJoinedGroupMemberships(userParticipantsPayload?.joinedGroupMemberships ?? []);
-        setOwnedGroupMemberships(userParticipantsPayload?.ownedGroupMemberships ?? []);
-        setSelectedQuestionBankPoolId((currentPoolId) =>
-          currentPoolId && poolsPayload.pools.some((pool) => pool.id === currentPoolId)
-            ? currentPoolId
-            : null,
-        );
-        return;
+      function applyParticipants(payload: ParticipantsResponse) {
+        setParticipants(payload.participants);
+        setParticipantGroups(payload.participantGroups);
+        setGroupJoinRequests(payload.groupJoinRequests);
+        setJoinedGroupMemberships(payload.joinedGroupMemberships ?? []);
+        setOwnedGroupMemberships(payload.ownedGroupMemberships ?? []);
       }
 
-      const [questionsPayload, poolsPayload, participantsPayload, testsPayload, historyPayload, pollsPayload] =
-        await (roleBatchPromise as Promise<[QuestionApiResponse, PoolsResponse, ParticipantsResponse, ScheduledTestsResponse, HistoryResponse, PollsResponse]>);
+      const requests: Array<Promise<unknown>> = businessPanelOnly ? [brandingAndApportion] : [
+        brandingAndApportion,
+        fetch("/api/user/dashboard").then(readJson<UserDashboardResponse>).then((payload) => {
+          setOutgoingGroupJoinRequests(payload.groupJoinRequests);
+          setAvailableGames(payload.availableGames);
+          setParticipantPolls(payload.availablePolls);
+          setParticipantTests(payload.availableTests);
+          setParticipantTestHistory(payload.history);
+          setOverallGamePoints(payload.overallGamePoints);
+        }),
+        fetch("/api/admin/participants").then(readJson<ParticipantsResponse>).then(applyParticipants),
+        fetch("/api/admin/questions").then(readJson<QuestionApiResponse>).then((payload) => {
+          setQuestions(payload.questions);
+          setIsLoading(false);
+        }),
+        fetch("/api/admin/pools").then(readJson<PoolsResponse>).then((payload) => {
+          setPools(payload.pools);
+          setPoolCreationCapability(payload.creationCapability);
+          setSelectedQuestionBankPoolId((currentPoolId) =>
+            currentPoolId && payload.pools.some((pool) => pool.id === currentPoolId)
+              ? currentPoolId
+              : null,
+          );
+        }),
+        fetch("/api/admin/tests").then(readJson<ScheduledTestsResponse>).then((payload) => setScheduledTests(payload.scheduledTests)),
+        fetch("/api/admin/polls").then(readJson<PollsResponse>)
+          .catch((error: unknown) => {
+            if (currentActorRole !== "user") throw error;
+            return { pollQuestions: [] as PersistentPollQuestion[], scheduledPolls: [] as ScheduledPoll[] };
+          })
+          .then((payload) => {
+            setPollQuestions(payload.pollQuestions);
+            setScheduledPolls(payload.scheduledPolls);
+          }),
+      ];
 
-      setQuestions(questionsPayload.questions);
-      setPools(poolsPayload.pools);
-      setPoolCreationCapability(poolsPayload.creationCapability);
-      setParticipants(participantsPayload.participants);
-      setParticipantGroups(participantsPayload.participantGroups);
-      setGroupJoinRequests(participantsPayload.groupJoinRequests);
-      setJoinedGroupMemberships(participantsPayload.joinedGroupMemberships ?? []);
-      setOwnedGroupMemberships(participantsPayload.ownedGroupMemberships ?? []);
-      setPollQuestions(pollsPayload.pollQuestions);
-      setScheduledPolls(pollsPayload.scheduledPolls);
-      setScheduledTests(testsPayload.scheduledTests);
-      setHistory(historyPayload.history);
-      setLeaderboards(historyPayload.leaderboards);
-      setSummary(historyPayload.summary);
+      if (currentActorRole !== "user" && !businessPanelOnly) {
+        requests.push(fetch("/api/admin/history").then(readJson<HistoryResponse>).then((payload) => {
+          setHistory(payload.history);
+          setLeaderboards(payload.leaderboards);
+          setSummary(payload.summary);
+        }));
+      }
+      if (isSuperAdmin) {
+        setCategorySnapshot(null);
+        requests.push(fetch("/api/admin/user-categories").then(readJson<SuperAdminCategoryManagementResponse>).then(setCategoryManagement));
+      } else {
+        setCategoryManagement(null);
+        requests.push(fetch("/api/user/category").then(readJson<UserCategorySnapshotResponse>).catch(() => null).then(setCategorySnapshot));
+      }
 
-      setSelectedQuestionBankPoolId((currentPoolId) =>
-        currentPoolId && poolsPayload.pools.some((pool) => pool.id === currentPoolId)
-          ? currentPoolId
-          : null,
-      );
-
+      const failure = (await Promise.allSettled(requests)).find((result) => result.status === "rejected");
+      if (failure) throw (failure as PromiseRejectedResult).reason;
     } catch (error) {
       setFeedback(error instanceof Error ? error.message : "Unable to load the admin workspace.");
     } finally {
@@ -2275,12 +2111,6 @@ export function AdminQuestionWorkspace({
     }
   }
 
-  useEffect(() => {
-    if (initialApportionAction === "search") setIsApportionAddAppointmentOpen(true);
-    if (initialApportionAction === "business") setIsApportionBusinessPanelOpen(true);
-    // Run once for the deep link that opened the dashboard.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
 
   useEffect(() => {
     function handleRefreshRequest() {
@@ -2293,47 +2123,10 @@ export function AdminQuestionWorkspace({
 
   useEffect(() => {
     void loadWorkspace();
-    void (async () => {
-      try {
-        const params = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
-        const callbackMode = params?.get("payoutOnboarding");
-        const callbackAccountId = params?.get("accountId")?.trim() ?? "";
-        if (callbackMode === "callback" && callbackAccountId) {
-          const completed = await readJson<{
-            payoutAccount: { linkedAccountId: string; status: "created" | "onboarding" | "verified"; updatedAt: string } | null;
-          }>(
-            await fetch("/api/user/payments", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                action: "complete-onboarding",
-                linkedAccountId: callbackAccountId,
-              }),
-            }),
-          );
-          setPayoutAccount(completed.payoutAccount);
-          setPayoutFeedback("Bank account verified and linked via Razorpay.");
-          setIsPaymentsModalOpen(true);
-          if (typeof window !== "undefined") {
-            const cleanUrl = new URL(window.location.href);
-            cleanUrl.searchParams.delete("payoutOnboarding");
-            cleanUrl.searchParams.delete("accountId");
-            window.history.replaceState({}, "", cleanUrl.toString());
-          }
-          return;
-        }
-        const payload = await readJson<{
-          payoutAccount: { linkedAccountId: string; status: "created" | "onboarding" | "verified"; updatedAt: string } | null;
-        }>(await fetch("/api/user/payments"));
-        setPayoutAccount(payload.payoutAccount);
-      } catch {
-        // Ignore payout status fetch error on initial load
-      }
-    })();
   }, []);
 
   useEffect(() => {
-    if (activeParticipantTestId) {
+    if (activeParticipantTestId || businessPanelOnly) {
       return;
     }
 
@@ -2394,7 +2187,6 @@ export function AdminQuestionWorkspace({
         return;
       }
 
-      setIsApportionAddAppointmentOpen(false);
       setIsApportionBusinessPanelOpen(false);
       if (openSection === "schedule" || openSection === "poll-schedule") {
         setOpenSection("history");
@@ -2707,47 +2499,6 @@ export function AdminQuestionWorkspace({
     }
   }
 
-  async function handleCancelApportionAppointment(appointmentId: string, reason?: string) {
-    if (apportionUpdatePendingRef.current) return "Another appointment update is in progress. Please retry.";
-    if (!reason?.trim()) return "A cancellation reason is required.";
-
-    apportionUpdatePendingRef.current = true;
-    setIsApportionUpdating(true);
-    setFeedback(null);
-
-    try {
-      const payload = await readJson<ApportionDashboardResponse>(
-        await fetch("/api/user/apportion", {
-          body: JSON.stringify({ appointmentId, reason }),
-          headers: { "Content-Type": "application/json" },
-          method: "DELETE",
-        }),
-      );
-
-      setBusinessAppointmentShareCode(payload.appointmentShareCode ?? businessAppointmentShareCode);
-      setAvailableApportionBusinesses(payload.availableBusinesses ?? availableApportionBusinesses);
-      setOwnerApportionAppointments(payload.ownerAppointments);
-      setAppointmentOperatingHoursById(payload.appointmentOperatingHoursById ?? {});
-      setOwnerOperatingHoursByIdentifier(
-        normalizeOwnerOperatingHoursByIdentifier(payload.ownerOperatingHoursByIdentifier),
-      );
-      setRequesterApportionAppointments(payload.requesterAppointments);
-      if (rescheduleAppointmentId === appointmentId) {
-        setRescheduleAppointmentId(null);
-        setRescheduleDateInput("");
-        setRescheduleDateTimeInput("");
-      }
-      setFeedback("Appointment cancelled.");
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "Unable to cancel appointment.";
-      setFeedback(message);
-      return message;
-    } finally {
-      apportionUpdatePendingRef.current = false;
-      setIsApportionUpdating(false);
-    }
-  }
-
   async function handleApportionAction(
     appointmentId: string,
     action: "done" | "present-in-person" | "push-back" | "reject" | "reschedule",
@@ -2811,23 +2562,7 @@ export function AdminQuestionWorkspace({
   }
 
   function removeApportionDraftCard(draftId: string) {
-    setApportionDraftCards((currentDrafts) => {
-      const nextDrafts = currentDrafts.filter((draft) => draft.id !== draftId);
-
-      if (!nextDrafts.length) {
-        setIsApportionAddAppointmentOpen(false);
-      }
-
-      return nextDrafts;
-    });
-  }
-
-  function addApportionDraftCard() {
-    setIsApportionAddAppointmentOpen(true);
-  }
-
-  function closeApportionSearch() {
-    setIsApportionAddAppointmentOpen(false);
+    setApportionDraftCards((currentDrafts) => currentDrafts.filter((draft) => draft.id !== draftId));
   }
 
   async function refreshApportionBusinessAvailability(business: ApportionBusinessLookup) {
@@ -2980,7 +2715,6 @@ export function AdminQuestionWorkspace({
       );
 
       removeApportionDraftCard(draft.id);
-      setIsApportionAddAppointmentOpen(false);
       await loadWorkspace({ silent: true });
       setFeedback("Appointment booked from the dashboard.");
     } catch (error) {
@@ -3043,7 +2777,6 @@ export function AdminQuestionWorkspace({
     setPollScheduleAccessMode("yes");
     setPollScheduleRepeat(false);
     setPollScheduleCadence("weekly");
-    setPollScheduleTypedDrafts([]);
     setPollScheduleQuestionIds([]);
     setPollScheduleTitle("");
   }
@@ -3073,7 +2806,6 @@ export function AdminQuestionWorkspace({
     setPollScheduleGroupIds([...poll.participantGroupIds]);
     setPollScheduleOpenRequiresRegistration(Boolean(poll.openPollRequiresRegistration));
     setPollScheduleRepeat(false);
-    setPollScheduleTypedDrafts([]);
     setPollScheduleQuestionIds([...poll.questionIds]);
     setPollScheduleTitle(poll.title);
     setPollFeedback(null);
@@ -3186,23 +2918,7 @@ export function AdminQuestionWorkspace({
   const effectiveUserCategory: NormalUserCategory = categorySnapshot?.currentCategory ?? currentUserCategory ?? "trapit-normal";
 
   function openUpgradePanel(prompt?: UpgradePrompt | null) {
-    const resolvedPrompt: UpgradePrompt = prompt ?? (
-      effectiveUserCategory === "trapit-normal"
-        ? {
-            featureLabel: "Membership",
-            message: "Upgrade to Pro or Pro max",
-            showProButton: true,
-            showProMaxButton: true,
-            targetCategory: "trapit-pro",
-          }
-        : {
-            featureLabel: "Membership",
-            message: "Upgrade to Pro max",
-            showProButton: false,
-            showProMaxButton: true,
-            targetCategory: "trapit-pro-max",
-          }
-    );
+    const resolvedPrompt = prompt ?? (effectiveUserCategory === "trapit-normal" ? proUpgradePrompt("Membership") : null);
     setUpgradePrompt(resolvedPrompt);
     setCategoryFeedback(null);
     setIsUpgradePanelOpen(true);
@@ -3220,7 +2936,6 @@ export function AdminQuestionWorkspace({
   }
 
   function closeManagementDrawers() {
-    setIsApportionAddAppointmentOpen(false);
     setIsApportionBusinessPanelOpen(false);
     setIsUpgradePanelOpen(false);
     setIsManageUpgradesPanelOpen(false);
@@ -3720,6 +3435,12 @@ export function AdminQuestionWorkspace({
   }
 
   function handleTopLevelSelection(section: "apportion" | "poll" | "reports" | "test") {
+    // Apportion lives on the Bookings page.
+    if (section === "apportion") {
+      window.location.assign("/apportion");
+      return;
+    }
+
     closeManagementDrawers();
 
     if (section === "test") {
@@ -3736,28 +3457,16 @@ export function AdminQuestionWorkspace({
       return;
     }
 
-    setOpenSection(section === "reports" ? "reports-coming-soon" : "apportion");
+    setOpenSection("reports-coming-soon");
   }
 
   function renderMenuItem(label: string, section: AdminWorkspaceSection, className = "admin-menu-item") {
-    const lockedPrompt =
-      currentActorRole === "user" && currentUserCategory
-        ? getSectionUpgradePrompt(section, currentUserCategory)
-        : null;
-
     return (
       <button
         key={section}
         className={`${className}${openSection === section ? " is-active" : ""}`}
         type="button"
-        onClick={() => {
-          if (lockedPrompt) {
-            openUpgradePanel(lockedPrompt);
-            return;
-          }
-
-          handleMenuSectionSelection(section);
-        }}
+        onClick={() => handleMenuSectionSelection(section)}
       >
         {label}
       </button>
@@ -3765,23 +3474,13 @@ export function AdminQuestionWorkspace({
   }
 
   function renderOverflowSectionItem(label: string, section: AdminWorkspaceSection) {
-    const lockedPrompt =
-      currentActorRole === "user" && currentUserCategory
-        ? getSectionUpgradePrompt(section, currentUserCategory)
-        : null;
-
     return (
       <button
         className="workspace-overflow-action"
         key={section}
         type="button"
         onClick={() => {
-          if (lockedPrompt) {
-            openUpgradePanel(lockedPrompt);
-          } else {
-            handleMenuSectionSelection(section);
-          }
-
+          handleMenuSectionSelection(section);
           setIsOverflowMenuOpen(false);
         }}
       >
@@ -4398,6 +4097,11 @@ export function AdminQuestionWorkspace({
       return;
     }
 
+    if (isFreeGroupLimitReached()) {
+      openUpgradePanel(proUpgradePrompt("Groups"));
+      return;
+    }
+
     if (!selectedGroupParticipantIds.length && !groupGenerateInviteLink) {
       setGroupFeedback("Select at least one participant for the group or class.");
       return;
@@ -4578,155 +4282,23 @@ export function AdminQuestionWorkspace({
     });
   }
 
-  function togglePollQuestionSelection(questionId: string) {
-    setSelectedPollQuestionIds((currentIds) => toggleArrayValue(currentIds, questionId));
-  }
-
-  function handleToggleSelectAllPollQuestions() {
-    if (!pollQuestions.length) {
-      return;
-    }
-
-    const allSelected = pollQuestions.every((question) => selectedPollQuestionIds.includes(question.id));
-
-    setSelectedPollQuestionIds((currentIds) =>
-      allSelected
-        ? currentIds.filter((questionId) => !pollQuestions.some((question) => question.id === questionId))
-        : [...new Set([...currentIds, ...pollQuestions.map((question) => question.id)])],
-    );
-  }
-
-  function handleDeleteSelectedPollQuestions() {
-    if (!selectedPollQuestionIds.length) {
-      setPollFeedback("Select at least one poll question to remove.");
-      return;
-    }
-
-    const questionCount = selectedPollQuestionIds.length;
-    const confirmationMessage =
-      questionCount === 1
-        ? "Delete the selected poll question?"
-        : `Delete ${questionCount} selected poll questions?`;
-
-    if (!window.confirm(confirmationMessage)) {
-      return;
-    }
-
-    const questionIds = [...selectedPollQuestionIds];
-
-    void mutateWorkspace(async () => {
-      for (const questionId of questionIds) {
+  async function runPollQuestionAction(body: Record<string, unknown>, message: string) {
+    try {
+      await mutateWorkspace(async () => {
         await readJson<PollsResponse>(
           await fetch("/api/admin/polls", {
-            body: JSON.stringify({
-              mode: "delete-question",
-              questionId,
-            }),
-            headers: {
-              "Content-Type": "application/json",
-            },
+            body: JSON.stringify(body),
+            headers: { "Content-Type": "application/json" },
             method: "POST",
           }),
         );
-      }
-
-      setSelectedPollQuestionIds((currentIds) =>
-        currentIds.filter((questionId) => !questionIds.includes(questionId)),
-      );
-      setPollScheduleQuestionIds((currentIds) =>
-        currentIds.filter((questionId) => !questionIds.includes(questionId)),
-      );
-      setPollFeedback(
-        questionCount === 1
-          ? "Poll question deleted."
-          : `${questionCount} poll questions deleted.`,
-      );
-    }).catch((error) => {
-      handleWorkspaceActionError(error, "Unable to delete the selected poll questions.", setPollFeedback);
-    });
-  }
-
-  function handleStartEditingPollQuestion(question: PersistentPollQuestion) {
-    setEditingPollQuestionId(question.id);
-    setEditingPollQuestionDraft({
-      options: [...question.options],
-      prompt: question.prompt,
-      topic: question.topic,
-    });
-    setPollFeedback(null);
-  }
-
-  function handleCancelEditingPollQuestion() {
-    setEditingPollQuestionId(null);
-    setEditingPollQuestionDraft(null);
-  }
-
-  function updateEditablePollOption(index: number, value: string) {
-    setEditingPollQuestionDraft((currentDraft) => {
-      if (!currentDraft) {
-        return currentDraft;
-      }
-
-      return {
-        ...currentDraft,
-        options: currentDraft.options.map((option, optionIndex) =>
-          optionIndex === index ? value : option,
-        ),
-      };
-    });
-  }
-
-  function handleEditablePollOptionCountChange(nextCount: number) {
-    setEditingPollQuestionDraft((currentDraft) => {
-      if (!currentDraft) {
-        return currentDraft;
-      }
-
-      const nextOptions =
-        nextCount > currentDraft.options.length
-          ? [...currentDraft.options, ...createEmptyOptions(nextCount - currentDraft.options.length)]
-          : currentDraft.options.slice(0, nextCount);
-
-      return {
-        ...currentDraft,
-        options: nextOptions,
-      };
-    });
-  }
-
-  function handleSaveEditedPollQuestion(questionId: string) {
-    if (editingPollQuestionId !== questionId || !editingPollQuestionDraft) {
-      return;
-    }
-
-    const validationError = validatePollQuestionDraft(editingPollQuestionDraft);
-
-    if (validationError) {
-      setPollFeedback(validationError);
-      return;
-    }
-
-    void mutateWorkspace(async () => {
-      await readJson<PollsResponse>(
-        await fetch("/api/admin/polls", {
-          body: JSON.stringify({
-            draft: editingPollQuestionDraft,
-            mode: "update-question",
-            questionId,
-          }),
-          headers: {
-            "Content-Type": "application/json",
-          },
-          method: "POST",
-        }),
-      );
-
-      setEditingPollQuestionId(null);
-      setEditingPollQuestionDraft(null);
-      setPollFeedback("Poll question updated.");
-    }).catch((error) => {
+      });
+      setPollFeedback(message);
+      return true;
+    } catch (error) {
       handleWorkspaceActionError(error, "Unable to update the poll question.", setPollFeedback);
-    });
+      return false;
+    }
   }
 
   function handleCommitPollImport() {
@@ -5078,27 +4650,14 @@ export function AdminQuestionWorkspace({
   }
 
   function handleSchedulePoll() {
-    const typedDrafts = pollScheduleTypedDrafts.filter((draft) =>
-      draft.prompt.trim() || draft.topic.trim() || draft.options.some((option) => option.trim()),
-    );
-
-    if (!pollQuestions.length && !typedDrafts.length) {
+    if (!pollQuestions.length) {
       setPollFeedback("Add poll questions before scheduling a poll.");
       return;
     }
 
-    if (!pollScheduleQuestionIds.length && !typedDrafts.length) {
+    if (!pollScheduleQuestionIds.length) {
       setPollFeedback("Select at least one poll question.");
       return;
-    }
-
-    for (const draft of typedDrafts) {
-      const validationError = validatePollQuestionDraft(draft);
-
-      if (validationError) {
-        setPollFeedback(validationError);
-        return;
-      }
     }
 
     const recurrenceFrequency: PollRecurrenceFrequency | null = pollScheduleRepeat && !editingScheduledPollId ? pollScheduleCadence : null;
@@ -5117,13 +4676,7 @@ export function AdminQuestionWorkspace({
 
     if (pollScheduleParticipantType === "open" && !isSuperAdmin) {
       if (!normalUserCategoryDefinitions[effectiveUserCategory].poll.shareOpenToAll) {
-        openUpgradePanel({
-          featureLabel: "Open polls",
-          message: "Upgrade to Pro max",
-          showProButton: false,
-          showProMaxButton: true,
-          targetCategory: "trapit-pro-max",
-        });
+        openUpgradePanel(proUpgradePrompt("Open polls"));
         return;
       }
     }
@@ -5136,7 +4689,6 @@ export function AdminQuestionWorkspace({
             branding: normalizeBrandingInput(workspaceBranding),
             generateQrCode: pollScheduleParticipantType === "open",
             mode: editingScheduledPollId ? "update-poll" : "schedule-poll",
-            drafts: typedDrafts,
             openPollRequiresRegistration: pollScheduleOpenRequiresRegistration,
             participantGroupIds: pollScheduleGroupIds,
             participantType: pollScheduleParticipantType,
@@ -5161,25 +4713,6 @@ export function AdminQuestionWorkspace({
     }).catch((error) => {
       handleWorkspaceActionError(error, "Unable to save the poll.", setPollFeedback);
     });
-  }
-
-  function handleAddTypedPollScheduleDraft() {
-    setPollScheduleTypedDrafts((currentDrafts) => [...currentDrafts, createEmptyPollScheduleDraft()]);
-  }
-
-  function handleUpdateTypedPollScheduleDraft(
-    draftIndex: number,
-    updater: (draft: EditablePollScheduleDraft) => EditablePollScheduleDraft,
-  ) {
-    setPollScheduleTypedDrafts((currentDrafts) =>
-      currentDrafts.map((draft, currentIndex) => (currentIndex === draftIndex ? updater(draft) : draft)),
-    );
-  }
-
-  function handleRemoveTypedPollScheduleDraft(draftIndex: number) {
-    setPollScheduleTypedDrafts((currentDrafts) =>
-      currentDrafts.filter((_, currentIndex) => currentIndex !== draftIndex),
-    );
   }
 
   function toggleOpenPollResultDetails(pollId: string) {
@@ -5290,7 +4823,21 @@ export function AdminQuestionWorkspace({
     });
   }
 
+  function isFreeGroupLimitReached() {
+    if (isSuperAdmin || effectiveUserCategory !== "trapit-normal") return false;
+    const createdCount = participantGroups.filter((group) =>
+      Boolean(currentAdminIdentifier && group.ownerIdentifier && participantIdentifiersMatch(group.ownerIdentifier, currentAdminIdentifier)),
+    ).length;
+
+    return createdCount >= normalUserCategoryDefinitions[effectiveUserCategory].group.maxCreatedGroups;
+  }
+
   function handleCreateEmptyGroup() {
+    if (isFreeGroupLimitReached()) {
+      openUpgradePanel(proUpgradePrompt("Groups"));
+      return;
+    }
+
     setGroupFeedback(null);
     void mutateWorkspace(async () => {
       const payload = await readJson<ParticipantsResponse>(
@@ -5661,223 +5208,25 @@ export function AdminQuestionWorkspace({
     };
   }
 
-  function buildGroupPaymentCalendarWindow(offsetMonths = 0, boundaryIso?: string | null) {
-    const today = new Date();
-    const currentMonthIndex = today.getFullYear() * 12 + today.getMonth();
-    const parsedBoundary = boundaryIso ? new Date(boundaryIso) : null;
-    const earliestMonthIndex =
-      parsedBoundary && !Number.isNaN(parsedBoundary.getTime())
-        ? parsedBoundary.getFullYear() * 12 + parsedBoundary.getMonth()
-        : currentMonthIndex;
-
-    const minStartMonthIndex = Math.min(earliestMonthIndex, currentMonthIndex);
-    const defaultStartMonthIndex = Math.max(minStartMonthIndex, currentMonthIndex - 2);
-    const maxStartMonthIndex = currentMonthIndex + 6;
-    const minOffset = minStartMonthIndex - defaultStartMonthIndex;
-    const maxOffset = maxStartMonthIndex - defaultStartMonthIndex;
-    const clampedOffsetMonths = Math.max(minOffset, Math.min(maxOffset, offsetMonths));
-    const startMonthIndex = defaultStartMonthIndex + clampedOffsetMonths;
-
-    const months = Array.from({ length: 6 }, (_, index) => {
-      const monthIndex = startMonthIndex + index;
-      const year = Math.floor(monthIndex / 12);
-      const month0 = ((monthIndex % 12) + 12) % 12;
-      const monthKey = `${year}-${String(month0 + 1).padStart(2, "0")}`;
-      const date = new Date(year, month0, 1);
-      const monthLabel = date.toLocaleDateString("en-IN", { month: "short", year: "2-digit" });
-      return {
-        isBeforeBoundary: monthIndex < minStartMonthIndex,
-        monthKey,
-        monthLabel,
-      };
-    });
-
-    return {
-      canGoNext: clampedOffsetMonths < maxOffset,
-      canGoPrevious: clampedOffsetMonths > minOffset,
-      clampedOffsetMonths,
-      months,
-    };
-  }
-
   function getMemberLeaveCutoffKeys(record: GroupMembershipRecord): {
     leaveDateKey: string | null;
-    leaveMonthKey: string | null;
   } {
     if (record.status !== "left" && record.status !== "removed") {
-      return { leaveDateKey: null, leaveMonthKey: null };
+      return { leaveDateKey: null };
     }
     const endedSource = record.endedAt ?? record.updatedAt;
     const parsed = endedSource ? new Date(endedSource) : null;
     if (!parsed || Number.isNaN(parsed.getTime())) {
-      return { leaveDateKey: "0000-01-01", leaveMonthKey: "0000-01" };
+      return { leaveDateKey: "0000-01-01" };
     }
     const year = parsed.getFullYear();
     const month = String(parsed.getMonth() + 1).padStart(2, "0");
     const day = String(parsed.getDate()).padStart(2, "0");
     return {
       leaveDateKey: `${year}-${month}-${day}`,
-      leaveMonthKey: `${year}-${month}`,
     };
   }
 
-  function getPendingMonthsUpToTarget(
-    record: GroupMembershipRecord,
-    groupCreatedAt: string | null | undefined,
-    targetMonthKey: string,
-  ): string[] {
-    const match = targetMonthKey.match(/^(\d{4})-(\d{2})$/);
-    if (!match) return [targetMonthKey];
-    const targetYear = Number.parseInt(match[1], 10);
-    const targetMonth0 = Number.parseInt(match[2], 10) - 1;
-    const targetMonthIndex = targetYear * 12 + targetMonth0;
-
-    const boundaryCandidates: number[] = [];
-    for (const iso of [record.joinedAt, record.createdAt, groupCreatedAt]) {
-      if (!iso) continue;
-      const parsed = new Date(iso);
-      if (!Number.isNaN(parsed.getTime())) {
-        boundaryCandidates.push(parsed.getFullYear() * 12 + parsed.getMonth());
-      }
-    }
-    const startMonthIndex = boundaryCandidates.length > 0
-      ? Math.max(...boundaryCandidates)
-      : targetMonthIndex;
-    if (targetMonthIndex < startMonthIndex) return [];
-
-    const pending: string[] = [];
-    const payments = record.paymentsByMonthKey ?? {};
-    for (let idx = startMonthIndex; idx <= targetMonthIndex; idx += 1) {
-      const y = Math.floor(idx / 12);
-      const m0 = ((idx % 12) + 12) % 12;
-      const key = `${y}-${String(m0 + 1).padStart(2, "0")}`;
-      if (!payments[key]) {
-        pending.push(key);
-      }
-    }
-    return pending;
-  }
-
-  function handleOpenGroupPaymentPrompt(group: ParticipantGroup) {
-    const isAlreadyEnabled = Boolean(group.paymentTrackingEnabled && (group.monthlyPaymentAmountInr ?? 0) > 0);
-    if (!isSuperAdmin && !isAlreadyEnabled) {
-      const maxAllowed = effectiveUserCategory === "trapit-pro-max"
-        ? 10
-        : effectiveUserCategory === "trapit-pro"
-          ? 4
-          : 0;
-      const currentEnabledCount = participantGroups.filter(
-        (entry) =>
-          entry.id !== group.id
-          && entry.ownerIdentifier
-          && currentAdminIdentifier
-          && participantIdentifiersMatch(entry.ownerIdentifier, currentAdminIdentifier)
-          && entry.paymentTrackingEnabled
-          && (entry.monthlyPaymentAmountInr ?? 0) > 0,
-      ).length;
-
-      if (maxAllowed === 0 || currentEnabledCount >= maxAllowed) {
-        openUpgradePanel({
-          featureLabel: "Group Payments",
-          message: effectiveUserCategory === "trapit-normal" ? "Upgrade to Pro or Pro max" : "Upgrade to Pro max",
-          showProButton: effectiveUserCategory === "trapit-normal",
-          showProMaxButton: effectiveUserCategory !== "trapit-pro-max",
-          targetCategory: effectiveUserCategory === "trapit-normal" ? "trapit-pro" : "trapit-pro-max",
-        });
-        return;
-      }
-    }
-
-    setGroupPaymentPromptFeedback(null);
-    setGroupPaymentPromptGroup({
-      amountDraft: String(group.monthlyPaymentAmountInr ?? 500),
-      commitmentDraft: group.paymentCommitment ?? "",
-      currentEnabled: Boolean(group.paymentTrackingEnabled),
-      groupId: group.id,
-      groupName: group.name,
-    });
-  }
-
-  async function handleSaveGroupPaymentSettings(enable: boolean) {
-    if (!groupPaymentPromptGroup) return;
-    const parsedAmount = Math.round(Number(groupPaymentPromptGroup.amountDraft));
-    if (enable && (!Number.isFinite(parsedAmount) || parsedAmount <= 0)) {
-      setGroupPaymentPromptFeedback("Enter a valid monthly payment amount in INR.");
-      return;
-    }
-    if (enable && !groupPaymentPromptGroup.commitmentDraft.trim()) {
-      setGroupPaymentPromptFeedback("Explain why you are asking for payment before enabling it.");
-      return;
-    }
-    if (enable && (!payoutAccount || payoutAccount.status !== "verified" || !payoutAccount.linkedAccountId)) {
-      setGroupPaymentPromptFeedback(
-        "Your bank details must be up to date, verified, and linked in Pay Account Settings before activating payments for this group.",
-      );
-      return;
-    }
-
-    setGroupPaymentPromptFeedback(null);
-    lastLocalMutationMsRef.current = Date.now();
-    try {
-      const payload = await readJson<ParticipantsResponse>(
-        await fetch("/api/admin/participants", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            enabled: enable,
-            groupId: groupPaymentPromptGroup.groupId,
-            mode: "toggle-group-payment-tracking",
-            monthlyPaymentAmountInr: enable ? parsedAmount : null,
-            paymentCommitment: enable ? groupPaymentPromptGroup.commitmentDraft.trim() : undefined,
-          }),
-        }),
-      );
-      setParticipants(payload.participants);
-      setParticipantGroups(payload.participantGroups);
-      setGroupJoinRequests(payload.groupJoinRequests);
-      setJoinedGroupMemberships(payload.joinedGroupMemberships ?? []);
-      setOwnedGroupMemberships(payload.ownedGroupMemberships ?? []);
-      setGroupPaymentPromptGroup(null);
-      setGroupFeedback(
-        enable
-          ? `Monthly group payment enabled (INR ${parsedAmount}/month).`
-          : "Monthly group payment disabled.",
-      );
-    } catch (error) {
-      setGroupPaymentPromptFeedback(
-        error instanceof Error ? error.message : "Unable to update group payment settings.",
-      );
-    }
-  }
-
-  async function handleInitiatePayoutOnboarding() {
-    if (isOnboardingPayout) return;
-    setIsOnboardingPayout(true);
-    setPayoutFeedback(null);
-    try {
-      const payload = await readJson<{
-        linkedAccountId: string | null;
-        onboardingUrl: string;
-        payoutAccount: { linkedAccountId: string; status: "created" | "onboarding" | "verified"; updatedAt: string } | null;
-      }>(
-        await fetch("/api/user/payments", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "initiate-onboarding" }),
-        }),
-      );
-      if (payload.payoutAccount) {
-        setPayoutAccount(payload.payoutAccount);
-      }
-      if (typeof window !== "undefined" && payload.onboardingUrl) {
-        window.location.assign(payload.onboardingUrl);
-      }
-    } catch (error) {
-      setPayoutFeedback(error instanceof Error ? error.message : "Unable to initiate Razorpay account onboarding.");
-    } finally {
-      setIsOnboardingPayout(false);
-    }
-  }
   const isScheduleSelfTestSelected = scheduleParticipantGroupIds.includes(SELF_TEST_GROUP_OPTION_ID);
   const selectedScheduleGroupIds = scheduleParticipantGroupIds.filter((groupId) => groupId !== SELF_TEST_GROUP_OPTION_ID);
   const ownedScheduleGroups = participantGroups.filter((group) => Boolean(currentAdminIdentifier && group.ownerIdentifier && participantIdentifiersMatch(group.ownerIdentifier, currentAdminIdentifier)));
@@ -5901,42 +5250,37 @@ export function AdminQuestionWorkspace({
     && (isGameMode || (Number(scheduleDurationMinutes) > 0 && Number(scheduleQuestionCount) > 0
       && (assessmentKind === "instant" || Boolean(scheduleStartsAtInput)))));
 
-  function handleScheduleTest() {
-    if (!isSuperAdmin && !isScheduleSelfTestSelected) {
-      if (effectiveUserCategory === "trapit-normal") {
-        openUpgradePanel({
-          featureLabel: "Scheduled tests",
-          message: "Upgrade to Pro or Pro max",
-          showProButton: true,
-          showProMaxButton: true,
-          targetCategory: "trapit-pro",
-        });
-        return;
+  // Mirrors the server check: Free users share one allowance for tests and Rapid tests; self-tests don't count.
+  function isFreeTestLimitReached(plannedCount: number, excludeTestId?: string | null) {
+    if (isSuperAdmin || effectiveUserCategory !== "trapit-normal") return false;
+    const period = categorySnapshot?.usagePeriod;
+    const now = new Date();
+    const isInPeriod = (value: string) => {
+      const createdAt = new Date(value);
+      if (period) {
+        return createdAt.getTime() >= new Date(period.startsAt).getTime() && createdAt.getTime() < new Date(period.endsAt).getTime();
       }
-      const now = new Date();
-      const periodStartTime = categorySnapshot?.usagePeriod ? new Date(categorySnapshot.usagePeriod.startsAt).getTime() : null;
-      const periodEndTime = categorySnapshot?.usagePeriod ? new Date(categorySnapshot.usagePeriod.endsAt).getTime() : null;
-      const scheduledTestsThisMonth = scheduledTests
-        .filter((test) => test.id !== editingScheduledTestId)
-        .filter((test) => {
-          const createdAt = new Date(test.createdAt);
-          if (periodStartTime !== null && periodEndTime !== null) {
-            return createdAt.getTime() >= periodStartTime && createdAt.getTime() < periodEndTime;
-          }
-          return createdAt.getFullYear() === now.getFullYear() && createdAt.getMonth() === now.getMonth();
-        }).length;
+      return createdAt.getFullYear() === now.getFullYear() && createdAt.getMonth() === now.getMonth();
+    };
+    const testCount = scheduledTests.filter((test) =>
+      test.id !== excludeTestId
+      && isInPeriod(test.createdAt)
+      && !(currentAdminIdentifier && !test.participantGroupIds.length && test.participantIds.length === 1
+        && participantIdentifiersMatch(test.participantIds[0], currentAdminIdentifier)),
+    ).length;
+    const gameCount = availableGames.filter((game) => game.isCreator && isInPeriod(game.createdAt)).length;
+    const maxTests = categorySnapshot?.scheduledTestLimit ?? normalUserCategoryDefinitions[effectiveUserCategory].test.maxScheduledTestsPerMonth;
+
+    return testCount + gameCount + plannedCount > maxTests;
+  }
+
+  function handleScheduleTest() {
+    if (!isScheduleSelfTestSelected) {
       const plannedCount = editingScheduledTestId || isGameMode || scheduleRepeatMode === "none"
         ? 1
         : Math.min(10, Math.max(1, Number.parseInt(scheduleRepeatInstanceCount, 10) || 1));
-      const maxTests = categorySnapshot?.scheduledTestLimit ?? normalUserCategoryDefinitions[effectiveUserCategory].test.maxScheduledTestsPerMonth;
-      if (scheduledTestsThisMonth + plannedCount > maxTests && effectiveUserCategory === "trapit-pro") {
-        openUpgradePanel({
-          featureLabel: "Scheduled tests",
-          message: "Upgrade to Pro max",
-          showProButton: false,
-          showProMaxButton: true,
-          targetCategory: "trapit-pro-max",
-        });
+      if (isFreeTestLimitReached(plannedCount, editingScheduledTestId)) {
+        openUpgradePanel(proUpgradePrompt("Scheduled tests"));
         return;
       }
     }
@@ -6102,6 +5446,25 @@ export function AdminQuestionWorkspace({
     });
   }
 
+  function handleSaveTestSeries(remainingInstances: number) {
+    if (!editingTestSeries) return;
+    const { seriesId } = editingTestSeries;
+    setTestSeriesFeedback(null);
+    void mutateWorkspace(async () => {
+      await readJson<ScheduledTestsResponse>(
+        await fetch("/api/admin/tests", {
+          body: JSON.stringify({ remainingInstances, seriesId }),
+          headers: { "Content-Type": "application/json" },
+          method: "PATCH",
+        }),
+      );
+      setEditingTestSeries(null);
+      setFeedback("Recurring test updated.");
+    }).catch((error) => {
+      handleWorkspaceActionError(error, "Unable to update the recurring test.", setTestSeriesFeedback);
+    });
+  }
+
   function handleAcceptGame(gameId: string) {
     const gameTab = window.open(`/user/game/${encodeURIComponent(gameId)}?accept=1`, "_blank", "noopener,noreferrer");
     setFeedback(gameTab ? "Game opened in a dedicated tab." : "Allow pop-ups to open the game waiting room.");
@@ -6159,11 +5522,6 @@ export function AdminQuestionWorkspace({
   const areAllVisibleQuestionsSelected =
     filteredQuestionBankQuestionIds.length > 0 &&
     filteredQuestionBankQuestionIds.every((questionId) => selectedQuestionIds.includes(questionId));
-  const selectedVisiblePollQuestionIds = pollQuestions
-    .map((question) => question.id)
-    .filter((questionId) => selectedPollQuestionIds.includes(questionId));
-  const areAllPollQuestionsSelected =
-    pollQuestions.length > 0 && pollQuestions.every((question) => selectedPollQuestionIds.includes(question.id));
   const questionBankQuestionPositionById = useMemo(
     () =>
       new Map(
@@ -6454,8 +5812,19 @@ export function AdminQuestionWorkspace({
 
     return true;
   });
+  // Instances of a recurring test share one row, led by the next one due.
+  const testsByRow = new Map<string, UnifiedAdminTestListItem[]>();
+  for (const item of filteredMergedTests) {
+    const rowKey = item.scheduledTest?.seriesId ?? item.participantTest?.seriesId ?? item.id;
+    testsByRow.set(rowKey, [...testsByRow.get(rowKey) ?? [], item]);
+  }
+  const testRows = Array.from(testsByRow.values()).map((instances) => {
+    const isSeries = Boolean(instances[0].scheduledTest?.seriesId ?? instances[0].participantTest?.seriesId);
+    const summary = summarizeTestSeries(instances);
+    return { instances, series: isSeries ? summary : null, test: summary.current };
+  });
   const assessmentLogRows: AssessmentLogRow[] = [
-    ...filteredMergedTests.map((test) => {
+    ...testRows.map(({ instances, series, test }) => {
       const scheduledTest = test.scheduledTest;
       const participantTest = test.participantTest;
       const participantResult = participantTest?.participantResult;
@@ -6482,6 +5851,54 @@ export function AdminQuestionWorkspace({
       const canParticipate = test.hasParticipantScope || Boolean(scheduledTest?.resolvedParticipantIdentifiers.some((id) => participantIdentifiersMatch(id, currentAdminIdentifier ?? "")));
       const isInstant = (scheduledTest?.assessmentKind ?? participantTest?.assessmentKind) === "instant";
       const instantStarted = Boolean(scheduledTest?.startedAt ?? participantTest?.startedAt ?? scheduledTest?.countdownStartedAt ?? participantTest?.countdownStartedAt);
+      // A recurring test only lets its remaining count change; a single test opens the full editor.
+      const editTest = !scheduledTest ? undefined : () => {
+        if (series && scheduledTest.seriesId) {
+          const pending = instances.filter((entry) => entry.status !== "completed");
+          const launched = pending.filter((entry) => entry.status === "live" || Boolean(entry.scheduledTest?.countdownStartedAt || entry.scheduledTest?.participantSessions?.length));
+          setTestSeriesFeedback(null);
+          setEditingTestSeries({
+            completedCount: series.completedCount,
+            minimumRemaining: Math.max(1, launched.length),
+            remaining: pending.length,
+            repeatLabel: formatTestSeriesLabel(scheduledTest.repeatStepDays, test.startsAt, series.position, series.total),
+            seriesId: scheduledTest.seriesId,
+            title: getTestSeriesTitle(test.title),
+          });
+        } else if (scheduledTest.participantIds.length) {
+          handleStartEditingSelfTest(scheduledTest);
+        } else {
+          handleStartEditingScheduledTest(scheduledTest);
+        }
+      };
+      const statusControl = test.status === "scheduled"
+        ? isInstant
+          ? <a className="button-secondary small-button" href={`/user/test/${encodeURIComponent(test.id)}`} rel="noreferrer" target="_blank">{instantStarted ? "Live" : "Accept"}</a>
+          : useParticipantScope
+          ? <span className="status-chip warning">Upcoming</span>
+          : scheduledTest
+            ? <button className="button-secondary small-button" type="button" onClick={editTest}>Upcoming</button>
+            : <span className="status-chip warning">Upcoming</span>
+        : test.status === "live"
+          ? submitted
+            ? <span className="status-chip success">Submitted</span>
+            : isInstant && !instantStarted
+              ? <a className="button-secondary small-button" href={`/user/test/${encodeURIComponent(test.id)}`} rel="noreferrer" target="_blank">Accept</a>
+              : useParticipantScope || canParticipate || isInstant
+              ? <a className="button-secondary small-button" href={`/user/test/${encodeURIComponent(test.id)}`} rel="noreferrer" target="_blank">Live</a>
+              : <span className="status-chip success">Live</span>
+          : <a className="button-secondary small-button" href={`/test-results/${encodeURIComponent(test.id)}`} rel="noreferrer" target="_blank">Results</a>;
+      // A test shared with groups can be passed on until its results are out.
+      const linkKey = `test-link-${test.id}`;
+      const canCopyLink = test.status !== "completed" && !isInstant && groupIds.length > 0;
+      const title = series ? getTestSeriesTitle(test.title) : test.title;
+      const repeatLabel = series
+        ? formatTestSeriesLabel(scheduledTest?.repeatStepDays ?? participantTest?.repeatStepDays, test.startsAt, series.position, series.total)
+        : null;
+      // Results of finished instances stay reachable while the row shows the next one.
+      const earlierResults = series?.latestCompleted && test.status !== "completed"
+        ? <a className="button-secondary small-button" href={`/test-results/${encodeURIComponent(series.latestCompleted.id)}`} rel="noreferrer" target="_blank">Results</a>
+        : null;
 
       return {
         creatorName: scheduledTest?.creatorDisplayName ?? participantTest?.creatorDisplayName ?? "Creator",
@@ -6509,33 +5926,21 @@ export function AdminQuestionWorkspace({
         sortTime: test.status === "completed"
           ? new Date(test.startsAt).getTime() + (test.durationMinutes * 60_000)
           : new Date(test.startsAt).getTime(),
-        status: participantTest?.isLocked && !participantTest.isCreator
-          ? <button className="button-secondary small-button" type="button" onClick={() => handleOpenLockedPayment(groupIds, test.startsAt)}>🔒 Locked</button>
-          : test.status === "scheduled"
-          ? isInstant
-            ? <a className="button-secondary small-button" href={`/user/test/${encodeURIComponent(test.id)}`} rel="noreferrer" target="_blank">{instantStarted ? "Live" : "Accept"}</a>
-            : useParticipantScope
-            ? <span className="status-chip warning">Upcoming</span>
-            : scheduledTest
-              ? <button className="button-secondary small-button" type="button" onClick={() => scheduledTest.participantIds.length ? handleStartEditingSelfTest(scheduledTest) : handleStartEditingScheduledTest(scheduledTest)}>Upcoming</button>
-              : <span className="status-chip warning">Upcoming</span>
-          : test.status === "live"
-            ? submitted
-              ? <span className="status-chip success">Submitted</span>
-              : isInstant && !instantStarted
-                ? <a className="button-secondary small-button" href={`/user/test/${encodeURIComponent(test.id)}`} rel="noreferrer" target="_blank">Accept</a>
-                : useParticipantScope || canParticipate || isInstant
-                ? <a className="button-secondary small-button" href={`/user/test/${encodeURIComponent(test.id)}`} rel="noreferrer" target="_blank">Live</a>
-                : <span className="status-chip success">Live</span>
-            : <a className="button-secondary small-button" href={`/test-results/${encodeURIComponent(test.id)}`} rel="noreferrer" target="_blank">Results</a>,
-        test: test.title,
+        status: canCopyLink || earlierResults
+          ? <span className="test-status-actions">
+              {statusControl}
+              {canCopyLink ? <button aria-label={`Copy link to ${title}`} className="button-secondary small-button icon-button" title="Copy test link" type="button" onClick={() => void handleCopyLink(linkKey, getTestAccessUrl(scheduledTest?.shareCode ?? test.id))}>
+                {copiedLinkKey === linkKey ? <Check aria-hidden="true" size={15} /> : <Copy aria-hidden="true" size={15} />}
+              </button> : null}
+              {earlierResults}
+            </span>
+          : statusControl,
+        test: title,
         testType: isInstant ? ("Instant" as const) : null,
-        time: hasParticipantResult && participantResult
+        time: `${hasParticipantResult && participantResult
           ? `${formatElapsedTime(participantResult.elapsedMs)} / ${duration}`
-          : duration,
-        onSelect: test.status === "scheduled" && !isInstant && scheduledTest
-          ? () => scheduledTest.participantIds.length ? handleStartEditingSelfTest(scheduledTest) : handleStartEditingScheduledTest(scheduledTest)
-          : undefined,
+          : duration}${repeatLabel ? ` (${repeatLabel})` : ""}`,
+        onSelect: test.status !== "completed" && !isInstant && (series || test.status === "scheduled") ? editTest : undefined,
       };
     }),
     ...visibleGames.map((game) => {
@@ -6662,16 +6067,6 @@ export function AdminQuestionWorkspace({
           >
             {copiedLinkKey === "business-panel" ? <Check aria-hidden="true" className="apportion-action-icon" /> : <Copy aria-hidden="true" className="apportion-action-icon" />}
           </button>
-          <a
-            aria-label="Open booking page"
-            className="button-secondary small-button icon-button"
-            href={businessAppointmentUrl}
-            rel="noreferrer"
-            target="_blank"
-            title="Open booking page"
-          >
-            <ExternalLink aria-hidden="true" className="apportion-action-icon" />
-          </a>
           {businessAppointmentQrCode ? (
             <a
               aria-label="Download QR code"
@@ -7153,15 +6548,6 @@ export function AdminQuestionWorkspace({
     setPollScheduleQuestionIds((currentIds) =>
       currentIds.filter((questionId) => availablePollQuestionIds.has(questionId)),
     );
-    setSelectedPollQuestionIds((currentIds) =>
-      currentIds.filter((questionId) => availablePollQuestionIds.has(questionId)),
-    );
-    setEditingPollQuestionId((currentId) =>
-      currentId && availablePollQuestionIds.has(currentId) ? currentId : null,
-    );
-    setEditingPollQuestionDraft((currentDraft) =>
-      editingPollQuestionId && availablePollQuestionIds.has(editingPollQuestionId) ? currentDraft : null,
-    );
   }, [pollQuestions]);
 
   useEffect(() => {
@@ -7305,7 +6691,7 @@ export function AdminQuestionWorkspace({
             },
           },
           currency: orderPayload.currency,
-          description: requestedCategory === "trapit-pro-max" ? "TRAPit Pro Max (1 Month)" : "TRAPit Pro (1 Month)",
+          description: "TRAPit Pro (1 Month)",
           handler: async (response: {
             razorpay_order_id?: string;
             razorpay_payment_id?: string;
@@ -7367,147 +6753,6 @@ export function AdminQuestionWorkspace({
     }
   }
 
-  function handleOpenLockedPayment(groupIds: string[], startsAt: string) {
-    const startDate = new Date(startsAt);
-    const monthKey = `${startDate.getFullYear()}-${String(startDate.getMonth() + 1).padStart(2, "0")}`;
-
-    for (const groupId of groupIds) {
-      const group = participantGroups.find((entry) => entry.id === groupId);
-      const record = joinedGroupMemberships.find((entry) => entry.groupId === groupId && entry.status === "member");
-
-      if (!group || !record || !group.paymentTrackingEnabled || (group.monthlyPaymentAmountInr ?? 0) <= 0) {
-        continue;
-      }
-
-      const pendingMonths = getPendingMonthsUpToTarget(record, group.createdAt, monthKey);
-      openGroupPayCommitPrompt(record, monthKey, Math.max(1, pendingMonths.length) * (group.monthlyPaymentAmountInr ?? 0));
-      return;
-    }
-  }
-
-  function openGroupPayCommitPrompt(record: GroupMembershipRecord, monthKey: string, amountInr: number) {
-    const group = participantGroups.find((entry) => entry.id === record.groupId);
-
-    setGroupPayCommitPrompt({
-      accepted: false,
-      amountInr,
-      groupName: group?.name ?? record.groupName,
-      monthKey,
-      record,
-      text: group?.paymentCommitment?.trim() || GROUP_PAYMENT_DEFAULT_COMMITMENT,
-    });
-  }
-
-  async function handlePayGroupMonthlyFee(record: GroupMembershipRecord, monthKey: string) {
-    const paymentSlotKey = `${record.id}:${monthKey}`;
-    if (isProcessingGroupPaymentKey) return;
-    setIsProcessingGroupPaymentKey(paymentSlotKey);
-    setGroupFeedback(null);
-    try {
-      const orderPayload = await readJson<{
-        amount: number;
-        amountInr: number;
-        autopayMonths?: number;
-        autopaySubscriptionId?: string | null;
-        currency: string;
-        groupId: string;
-        groupName: string;
-        keyId: string;
-        monthKey: string;
-        monthKeys?: string[];
-        orderId: string;
-      }>(
-        await fetch("/api/admin/participants", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            commitmentAccepted: true,
-            groupId: record.groupId,
-            membershipId: record.id,
-            mode: "create-group-payment-order",
-            monthKey,
-          }),
-        }),
-      );
-
-      if (typeof window !== "undefined") {
-        const RazorpayConstructor = await ensureRazorpayCheckoutLoaded();
-        const normalizedContact = normalizeRazorpayContactPhone(currentAdminIdentifier);
-        const paidMonthsList = orderPayload.monthKeys?.length ? orderPayload.monthKeys : [orderPayload.monthKey];
-        const monthsSummary = paidMonthsList.length > 1
-          ? `${paidMonthsList[0]} to ${paidMonthsList[paidMonthsList.length - 1]} (${paidMonthsList.length} months)`
-          : orderPayload.monthKey;
-
-        const rzp = new RazorpayConstructor({
-          amount: orderPayload.amount,
-          config: {
-            display: {
-              preferences: {
-                show_default_blocks: true,
-              },
-            },
-          },
-          currency: orderPayload.currency,
-          description: `${orderPayload.groupName} (${monthsSummary} · 6M Autopay)`,
-          handler: async (response: {
-            razorpay_order_id?: string;
-            razorpay_payment_id?: string;
-            razorpay_signature?: string;
-          }) => {
-            try {
-              const payload = await readJson<ParticipantsResponse>(
-                await fetch("/api/admin/participants", {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({
-                    groupId: record.groupId,
-                    membershipId: record.id,
-                    mode: "verify-group-payment",
-                    monthKey,
-                    monthKeys: paidMonthsList,
-                    razorpayOrderId: response.razorpay_order_id,
-                    razorpayPaymentId: response.razorpay_payment_id,
-                    razorpaySignature: response.razorpay_signature,
-                    razorpaySubscriptionId: orderPayload.autopaySubscriptionId ?? null,
-                  }),
-                }),
-              );
-              setParticipants(payload.participants);
-              setParticipantGroups(payload.participantGroups);
-              setGroupJoinRequests(payload.groupJoinRequests);
-              setJoinedGroupMemberships(payload.joinedGroupMemberships ?? []);
-              setOwnedGroupMemberships(payload.ownedGroupMemberships ?? []);
-              setGroupFeedback(`Payment of INR ${orderPayload.amountInr} for ${monthsSummary} completed (6-month Autopay active).`);
-              await loadWorkspace({ silent: true });
-            } catch (verifyError) {
-              setGroupFeedback(
-                verifyError instanceof Error ? verifyError.message : "Unable to verify group payment.",
-              );
-            }
-          },
-          image: `${window.location.origin}/trapit-logo.jpeg`,
-          key: orderPayload.keyId,
-          method: {
-            card: true,
-            netbanking: true,
-            upi: true,
-            wallet: true,
-          },
-          name: "TRAPit.in",
-          order_id: orderPayload.orderId,
-          prefill: {
-            ...(normalizedContact ? { contact: normalizedContact } : {}),
-          },
-        });
-        rzp.open();
-      }
-    } catch (error) {
-      setGroupFeedback(error instanceof Error ? error.message : "Unable to start group payment.");
-    } finally {
-      setIsProcessingGroupPaymentKey(null);
-    }
-  }
-
   async function handleQuickAssignUserCategory(
     userIdentifier: string,
     userSub: string | null,
@@ -7536,7 +6781,7 @@ export function AdminQuestionWorkspace({
       setCategoryManagementFeedback(
         category === "trapit-normal"
           ? `Downgraded ${userIdentifier} to Normal user.`
-          : `Upgraded ${userIdentifier} to ${category === "trapit-pro-max" ? "TRAPit Pro Max" : "TRAPit Pro"} (${durationMonths === 12 ? "12 months" : "3 months"}).`,
+          : `Upgraded ${userIdentifier} to TRAPit Pro (${durationMonths === 12 ? "12 months" : "3 months"}).`,
       );
     } catch (error) {
       setCategoryManagementFeedback(
@@ -7607,8 +6852,13 @@ export function AdminQuestionWorkspace({
     }
   }
 
+  useEffect(() => {
+    // In panel-only use, closing the drawer (and any upgrade pop-up it opened) closes the whole thing.
+    if (businessPanelOnly && !isApportionBusinessPanelOpen && !isUpgradePanelOpen) businessPanelOnly.onClose();
+  }, [businessPanelOnly, isApportionBusinessPanelOpen, isUpgradePanelOpen]);
+
   return (
-    <div className="workspace-stack">
+    <div className="workspace-stack" hidden={Boolean(businessPanelOnly)}>
       {pathname === "/user" ? (
         <BrowserPushPrompt mode="automatic" publicKey={process.env.NEXT_PUBLIC_WEB_PUSH_PUBLIC_KEY ?? null} />
       ) : null}
@@ -7678,43 +6928,11 @@ export function AdminQuestionWorkspace({
                         }}
                       >
                         {isManageUpgradesPanelOpen ? "Hide manage upgrades" : "Manage upgrades"}
-                      </button>
-                      <button
-                        className="workspace-overflow-action"
-                        type="button"
-                        onClick={() => {
-                          setIsUnregisteredUsersOpen(true);
-                          setIsOverflowMenuOpen(false);
-                        }}
-                      >
-                        Unregistered users
-                      </button>
-                      <button
-                        className="workspace-overflow-action"
-                        type="button"
-                        onClick={() => {
-                          setWhatsAppInboxPhone(null);
-                          setIsWhatsAppInboxOpen(true);
-                          setIsOverflowMenuOpen(false);
-                        }}
-                      >
-                        WhatsApp inbox
-                        {whatsAppUnreadByPhone.length > 0 ? <span aria-label="Unread messages" className="whatsapp-unread-badge">{whatsAppUnreadByPhone.reduce((total, entry) => total + entry.unreadCount, 0)}</span> : null}
+                        {whatsAppUnreadTotal > 0 ? <span aria-label={`${whatsAppUnreadTotal} unread WhatsApp messages`} className="whatsapp-unread-badge">{whatsAppUnreadTotal}</span> : null}
                       </button>
                     </>
                   )}
                   {groupMenuItems.map((item) => renderOverflowSectionItem(item.label, item.section))}
-                  <button
-                    className="workspace-overflow-action"
-                    type="button"
-                    onClick={() => {
-                      setPayoutFeedback(null);
-                      setIsPaymentsModalOpen(true);
-                      setIsOverflowMenuOpen(false);
-                    }}
-                  >
-                    Payments
-                  </button>
                   <button
                     className="workspace-overflow-action"
                     type="button"
@@ -7759,7 +6977,7 @@ export function AdminQuestionWorkspace({
               <div>
                 <p className="eyebrow">Membership</p>
                 <h2 className="section-title" id="upgrade-modal-title">
-                  {upgradePrompt?.message ?? (effectiveUserCategory === "trapit-normal" ? "Upgrade to Pro or Pro max" : effectiveUserCategory === "trapit-pro" ? "Upgrade to Pro max" : "Membership Plan")}
+                  {upgradePrompt?.message ?? (effectiveUserCategory === "trapit-normal" ? "Upgrade to Pro" : "Membership Plan")}
                 </h2>
               </div>
               <FloatingWindowCloseButton label="Close Upgrade Modal" onClick={() => setIsUpgradePanelOpen(false)} />
@@ -7772,8 +6990,17 @@ export function AdminQuestionWorkspace({
               const daysRemainingLabel = daysRemainingCount !== null
                 ? `(${daysRemainingCount} day${daysRemainingCount === 1 ? "" : "s"} remaining)`
                 : "(Active)";
-              const isProClickable = effectiveUserCategory === "trapit-normal";
-              const isProMaxClickable = effectiveUserCategory === "trapit-normal" || effectiveUserCategory === "trapit-pro";
+              const isProUser = effectiveUserCategory === "trapit-pro-max";
+              const freeClassName = isProUser ? undefined : "is-current-category";
+              const proClassName = isProUser ? "is-current-category" : undefined;
+              const free = normalUserCategoryDefinitions["trapit-normal"];
+              const pro = normalUserCategoryDefinitions["trapit-pro-max"];
+              const planRows = [
+                ["Test: Schedule tests / month (incl. Rapid)", free.test.maxScheduledTestsPerMonth, pro.test.maxScheduledTestsPerMonth],
+                ["Apportion: Business Panel (services per address)", free.apportion.maxServicesPerAddress, pro.apportion.maxServicesPerAddress],
+                ["Poll: Open to all polls", "-", "Unlimited"],
+                ["Group: Groups you can create", free.group.maxCreatedGroups, "Unlimited"],
+              ];
 
               return (
                 <div className="leaderboard-table-wrap membership-upgrade-table-wrap">
@@ -7782,82 +7009,40 @@ export function AdminQuestionWorkspace({
                       <tr>
                         <th scope="col">S.N.</th>
                         <th scope="col">Features</th>
-                        <th className={effectiveUserCategory === "trapit-normal" ? "is-current-category" : undefined} scope="col">
+                        <th className={freeClassName} scope="col">
                           <div className="upgrade-tier-header-cell">
                             <span className="upgrade-tier-title">Free</span>
                           </div>
                         </th>
-                        <th className={effectiveUserCategory === "trapit-pro" ? "is-current-category" : undefined} scope="col">
-                          {isProClickable ? (
-                            <button
-                              className="upgrade-tier-clickable-button"
-                              disabled={isProcessingRazorpayUpgrade}
-                              type="button"
-                              onClick={() => void handleRequestCategoryUpgrade("trapit-pro")}
-                            >
-                              <span className="upgrade-tier-title">Pro</span>
-                              <span className="upgrade-tier-subline">(INR 250/month)</span>
-                            </button>
-                          ) : (
+                        <th className={proClassName} scope="col">
+                          {isProUser ? (
                             <div className="upgrade-tier-header-cell">
                               <span className="upgrade-tier-title">Pro</span>
-                              {effectiveUserCategory === "trapit-pro" ? (
-                                <span className="upgrade-tier-subline">{daysRemainingLabel}</span>
-                              ) : null}
+                              <span className="upgrade-tier-subline">{daysRemainingLabel}</span>
                             </div>
-                          )}
-                        </th>
-                        <th className={effectiveUserCategory === "trapit-pro-max" ? "is-current-category" : undefined} scope="col">
-                          {isProMaxClickable ? (
+                          ) : (
                             <button
                               className="upgrade-tier-clickable-button"
                               disabled={isProcessingRazorpayUpgrade}
                               type="button"
                               onClick={() => void handleRequestCategoryUpgrade("trapit-pro-max")}
                             >
-                              <span className="upgrade-tier-title">Pro Max</span>
+                              <span className="upgrade-tier-title">Pro</span>
                               <span className="upgrade-tier-subline">(INR 500/month)</span>
                             </button>
-                          ) : (
-                            <div className="upgrade-tier-header-cell">
-                              <span className="upgrade-tier-title">Pro Max</span>
-                              {effectiveUserCategory === "trapit-pro-max" ? (
-                                <span className="upgrade-tier-subline">{daysRemainingLabel}</span>
-                              ) : null}
-                            </div>
                           )}
                         </th>
                       </tr>
                     </thead>
                     <tbody>
-                      <tr>
-                        <td>1</td>
-                        <td>Test: Schedule test / month</td>
-                        <td className={effectiveUserCategory === "trapit-normal" ? "is-current-category" : undefined}>-</td>
-                        <td className={effectiveUserCategory === "trapit-pro" ? "is-current-category" : undefined}>{normalUserCategoryDefinitions["trapit-pro"].test.maxScheduledTestsPerMonth}</td>
-                        <td className={effectiveUserCategory === "trapit-pro-max" ? "is-current-category" : undefined}>{normalUserCategoryDefinitions["trapit-pro-max"].test.maxScheduledTestsPerMonth}</td>
-                      </tr>
-                      <tr>
-                        <td>2</td>
-                        <td>Apportion: Business Panel (services per address)</td>
-                        <td className={effectiveUserCategory === "trapit-normal" ? "is-current-category" : undefined}>-</td>
-                        <td className={effectiveUserCategory === "trapit-pro" ? "is-current-category" : undefined}>4</td>
-                        <td className={effectiveUserCategory === "trapit-pro-max" ? "is-current-category" : undefined}>10</td>
-                      </tr>
-                      <tr>
-                        <td>3</td>
-                        <td>Poll: Schedule Polls (open to all polls)</td>
-                        <td className={effectiveUserCategory === "trapit-normal" ? "is-current-category" : undefined}>-</td>
-                        <td className={effectiveUserCategory === "trapit-pro" ? "is-current-category" : undefined}>-</td>
-                        <td className={effectiveUserCategory === "trapit-pro-max" ? "is-current-category" : undefined}>10</td>
-                      </tr>
-                      <tr>
-                        <td>4</td>
-                        <td>Group: Groups with payment options</td>
-                        <td className={effectiveUserCategory === "trapit-normal" ? "is-current-category" : undefined}>-</td>
-                        <td className={effectiveUserCategory === "trapit-pro" ? "is-current-category" : undefined}>4</td>
-                        <td className={effectiveUserCategory === "trapit-pro-max" ? "is-current-category" : undefined}>10</td>
-                      </tr>
+                      {planRows.map(([feature, freeValue, proValue], index) => (
+                        <tr key={String(feature)}>
+                          <td>{index + 1}</td>
+                          <td>{feature}</td>
+                          <td className={freeClassName}>{freeValue}</td>
+                          <td className={proClassName}>{proValue}</td>
+                        </tr>
+                      ))}
                     </tbody>
                   </table>
                 </div>
@@ -7870,67 +7055,23 @@ export function AdminQuestionWorkspace({
         document.body,
       ) : null}
 
-      {isPaymentsModalOpen && typeof document !== "undefined" ? createPortal(
-        <div className="apportion-modal-overlay" role="presentation" onClick={() => setIsPaymentsModalOpen(false)}>
-          <div
-            aria-labelledby="payments-modal-title"
-            aria-modal="true"
-            className="apportion-floating-drawer upgrade-pricing-modal panel"
-            role="dialog"
-            onClick={(event) => event.stopPropagation()}
-          >
-            <div className="workspace-overflow-head">
-              <div>
-                <p className="eyebrow">Peer Payments &amp; Payouts</p>
-                <h2 className="section-title" id="payments-modal-title">Pay Account Settings</h2>
-              </div>
-              <FloatingWindowCloseButton label="Close Payments Modal" onClick={() => setIsPaymentsModalOpen(false)} />
-            </div>
-            <div className="form-stack">
-              <p className="muted-text">
-                Link your bank account via Razorpay to receive monthly peer payments from your groups. You will be redirected to Razorpay&apos;s secure portal to enter your Legal Business Name / Full Name, PAN Number, and Bank Account &amp; IFSC (or UPI ID) for automated penny-drop verification.
-              </p>
-              <p className="muted-text">
-                <strong>Security Note:</strong> Raw bank account numbers, passwords, and sensitive banking credentials are never stored on TRAPit servers—only your unique Razorpay Linked Account ID (<code>acc_...</code>) is stored.
-              </p>
-              {payoutAccount ? (
-                <div className="question-card nested-card">
-                  <div className="question-head">
-                    <strong>Linked Account ID: {payoutAccount.linkedAccountId}</strong>
-                    <span className="status-chip success">{payoutAccount.status === "verified" ? "Verified" : "Linked"}</span>
-                  </div>
-                  <p className="muted-text">Updated: {formatShortDateTime(payoutAccount.updatedAt)}</p>
-                </div>
-              ) : (
-                <p className="muted-text">No payout bank account is linked yet.</p>
-              )}
-              {payoutFeedback ? <p className="muted-text" role="status">{payoutFeedback}</p> : null}
-              <div className="inline-actions">
-                <button
-                  className="button"
-                  disabled={isOnboardingPayout}
-                  type="button"
-                  onClick={() => void handleInitiatePayoutOnboarding()}
-                >
-                  {isOnboardingPayout
-                    ? "Connecting to Razorpay..."
-                    : payoutAccount
-                      ? "Update / Re-verify on Razorpay"
-                      : "Add / Link Bank Account"}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>,
-        document.body,
+      {editingTestSeries ? (
+        <TestSeriesDrawer
+          feedback={testSeriesFeedback}
+          isSaving={isMutating}
+          key={editingTestSeries.seriesId}
+          series={editingTestSeries}
+          onClose={() => setEditingTestSeries(null)}
+          onSave={handleSaveTestSeries}
+        />
       ) : null}
 
       {isSearchTestOpen ? (
         <SearchTestModal
           onClose={() => setIsSearchTestOpen(false)}
-          onSelect={(shareCode) => {
+          onSelect={(groupShareCode) => {
             setIsSearchTestOpen(false);
-            setJoinTarget({ code: shareCode, kind: "test" });
+            setJoinTarget({ code: groupShareCode, kind: "group" });
           }}
         />
       ) : null}
@@ -7945,232 +7086,6 @@ export function AdminQuestionWorkspace({
             cleanUrl.searchParams.delete("code");
             window.history.replaceState({}, "", cleanUrl.toString());
           }}
-        />
-      ) : null}
-
-      {groupPaymentPromptGroup && typeof document !== "undefined" ? createPortal(
-        <div className="apportion-modal-overlay" role="presentation" onClick={() => setGroupPaymentPromptGroup(null)}>
-          <div
-            aria-labelledby="group-payment-setup-title"
-            aria-modal="true"
-            className="apportion-floating-drawer upgrade-pricing-modal panel"
-            role="dialog"
-            onClick={(event) => event.stopPropagation()}
-          >
-            <div className="workspace-overflow-head">
-              <div>
-                <p className="eyebrow">Group Payment Option</p>
-                <h2 className="section-title" id="group-payment-setup-title">
-                  {groupPaymentPromptGroup.groupName || "Group"} — Monthly Payment
-                </h2>
-              </div>
-              <FloatingWindowCloseButton label="Close Group Payment Setup" onClick={() => setGroupPaymentPromptGroup(null)} />
-            </div>
-            <div className="form-stack">
-              <div className="field">
-                <label htmlFor="group-monthly-payment-amount">Monthly payment amount (INR)</label>
-                <input
-                  id="group-monthly-payment-amount"
-                  min={1}
-                  placeholder="Enter monthly fee in INR (e.g. 500)"
-                  type="number"
-                  value={groupPaymentPromptGroup.amountDraft}
-                  onChange={(event) =>
-                    setGroupPaymentPromptGroup((current) =>
-                      current ? { ...current, amountDraft: event.target.value } : current,
-                    )
-                  }
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="group-payment-commitment">Why are you asking for payment? ({groupPaymentPromptGroup.commitmentDraft.length}/{GROUP_PAYMENT_COMMITMENT_MAX_LENGTH})</label>
-                <input
-                  id="group-payment-commitment"
-                  maxLength={GROUP_PAYMENT_COMMITMENT_MAX_LENGTH}
-                  placeholder="e.g. Covers trainer fees and study material"
-                  required
-                  type="text"
-                  value={groupPaymentPromptGroup.commitmentDraft}
-                  onChange={(event) =>
-                    setGroupPaymentPromptGroup((current) =>
-                      current ? { ...current, commitmentDraft: event.target.value.slice(0, GROUP_PAYMENT_COMMITMENT_MAX_LENGTH) } : current,
-                    )
-                  }
-                />
-                <small className="muted-text">Members read this before they pay.</small>
-              </div>
-              <div className="question-card nested-card">
-                <div className="question-head">
-                  <strong>Pay Account Settings</strong>
-                  {payoutAccount ? (
-                    <span className="status-chip success">{payoutAccount.linkedAccountId}</span>
-                  ) : (
-                    <span className="status-chip warning">Setup required</span>
-                  )}
-                </div>
-                <p className="muted-text">
-                  {payoutAccount
-                    ? `Peer group payments will be routed to your linked Razorpay account (${payoutAccount.linkedAccountId}).`
-                    : "Please set up your Pay Account Settings via Razorpay so monthly group payments can be settled to your bank account."}
-                </p>
-                <div className="inline-actions">
-                  <button
-                    className="button-secondary small-button"
-                    type="button"
-                    onClick={() => {
-                      setIsPaymentsModalOpen(true);
-                    }}
-                  >
-                    {payoutAccount ? "Manage Pay Account Settings" : "Setup Pay Account Settings"}
-                  </button>
-                </div>
-              </div>
-              {groupPaymentPromptFeedback ? <p className="form-error" role="alert">{groupPaymentPromptFeedback}</p> : null}
-              <div className="inline-actions">
-                <button
-                  className="button"
-                  disabled={isMutating || !payoutAccount || payoutAccount.status !== "verified" || !groupPaymentPromptGroup.commitmentDraft.trim()}
-                  type="button"
-                  onClick={() => void handleSaveGroupPaymentSettings(true)}
-                >
-                  {groupPaymentPromptGroup.currentEnabled ? "Update Monthly Payment" : "Enable Monthly Payment"}
-                </button>
-                {groupPaymentPromptGroup.currentEnabled ? (
-                  <button
-                    className="button-secondary"
-                    disabled={isMutating}
-                    type="button"
-                    onClick={() => void handleSaveGroupPaymentSettings(false)}
-                  >
-                    Disable Payment
-                  </button>
-                ) : null}
-              </div>
-            </div>
-          </div>
-        </div>,
-        document.body,
-      ) : null}
-
-      {groupPayCommitPrompt && typeof document !== "undefined" ? createPortal(
-        <div className="apportion-modal-overlay" role="presentation" onClick={() => setGroupPayCommitPrompt(null)}>
-          <div
-            aria-labelledby="group-pay-commit-title"
-            aria-modal="true"
-            className="apportion-floating-drawer upgrade-pricing-modal panel"
-            role="dialog"
-            onClick={(event) => event.stopPropagation()}
-          >
-            <div className="workspace-overflow-head">
-              <div>
-                <p className="eyebrow">Before you pay</p>
-                <h2 className="section-title" id="group-pay-commit-title">{groupPayCommitPrompt.groupName}</h2>
-              </div>
-              <FloatingWindowCloseButton label="Close payment note" onClick={() => setGroupPayCommitPrompt(null)} />
-            </div>
-            <div className="form-stack">
-              <p className="group-payment-commitment-text">{groupPayCommitPrompt.text}</p>
-              <label className="checkbox-row">
-                <input
-                  checked={groupPayCommitPrompt.accepted}
-                  type="checkbox"
-                  onChange={(event) =>
-                    setGroupPayCommitPrompt((current) => (current ? { ...current, accepted: event.target.checked } : current))
-                  }
-                />
-                <span>I have read the group creator&apos;s note.</span>
-              </label>
-              <div className="inline-actions">
-                <button
-                  className="button"
-                  disabled={!groupPayCommitPrompt.accepted}
-                  type="button"
-                  onClick={() => {
-                    const prompt = groupPayCommitPrompt;
-                    setGroupPayCommitPrompt(null);
-                    void handlePayGroupMonthlyFee(prompt.record, prompt.monthKey);
-                  }}
-                >
-                  Pay ₹{groupPayCommitPrompt.amountInr}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>,
-        document.body,
-      ) : null}
-
-      {groupPaymentDetail && typeof document !== "undefined" ? createPortal(
-        <div className="apportion-modal-overlay" role="presentation" onClick={() => setGroupPaymentDetail(null)}>
-          <div
-            aria-labelledby="group-payment-detail-title"
-            aria-modal="true"
-            className="apportion-floating-drawer upgrade-pricing-modal panel"
-            role="dialog"
-            onClick={(event) => event.stopPropagation()}
-          >
-            <div className="workspace-overflow-head">
-              <div>
-                <p className="eyebrow">{groupPaymentDetail.groupName}</p>
-                <h2 className="section-title" id="group-payment-detail-title">
-                  {groupPaymentDetail.memberLabel} · {groupPaymentDetail.monthLabel}
-                </h2>
-              </div>
-              <FloatingWindowCloseButton label="Close payment status" onClick={() => setGroupPaymentDetail(null)} />
-            </div>
-            <div className="form-stack">
-              {(() => {
-                const payment = groupPaymentDetail.payment;
-                const isSettled = payment.settlementStatus === undefined || payment.settlementStatus === "settled";
-                const formatDate = (value: string | null | undefined) =>
-                  value ? new Date(value).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" }) : "—";
-
-                return (
-                  <>
-                    <p>
-                      <strong>Amount:</strong> ₹{payment.amountInr}
-                    </p>
-                    <p>
-                      <strong>Paid on:</strong> {formatDate(payment.paidAt)}
-                    </p>
-                    <p>
-                      <strong>Status:</strong>{" "}
-                      <span className={`status-chip ${isSettled ? "success" : "warning"}`}>{isSettled ? "Settled" : "Processing"}</span>
-                    </p>
-                    {isSettled ? (
-                      <>
-                        {payment.settledAt ? (
-                          <p>
-                            <strong>Settled on:</strong> {formatDate(payment.settledAt)}
-                          </p>
-                        ) : null}
-                        <p>
-                          <strong>Transaction ID:</strong> {payment.transactionId ?? payment.paymentId ?? "—"}
-                        </p>
-                      </>
-                    ) : (
-                      <p>
-                        <strong>Estimated settlement:</strong> {formatDate(payment.estimatedSettlementAt)}
-                      </p>
-                    )}
-                  </>
-                );
-              })()}
-            </div>
-          </div>
-        </div>,
-        document.body,
-      ) : null}
-
-      {isSuperAdmin && isUnregisteredUsersOpen ? <UnregisteredUsersModal onClose={() => setIsUnregisteredUsersOpen(false)} /> : null}
-      {isSuperAdmin && isWhatsAppInboxOpen ? (
-        <WhatsAppInboxDrawer
-          initialPhone={whatsAppInboxPhone}
-          onClose={() => {
-            setIsWhatsAppInboxOpen(false);
-            void refreshWhatsAppUnread();
-          }}
-          onUnreadChanged={refreshWhatsAppUnread}
         />
       ) : null}
 
@@ -8193,7 +7108,7 @@ export function AdminQuestionWorkspace({
 
             {categoryManagementFeedback ? <p className="muted-text">{categoryManagementFeedback}</p> : null}
 
-            {categoryManagement?.managedUsers.length ? (
+            {categoryManagement ? (
               <div className="leaderboard-table-wrap workspace-result-table-wrap">
                 <table className="leaderboard-table manage-upgrades-table">
                   <thead>
@@ -8206,38 +7121,28 @@ export function AdminQuestionWorkspace({
                   </thead>
                   <tbody>
                     {categoryManagement.managedUsers.map((user, index) => {
-                      const isSelectingPro =
-                        superAdminUpgradePendingRow?.identifier === user.identifier
-                        && superAdminUpgradePendingRow.targetCategory === "trapit-pro";
-                      const isSelectingProMax =
-                        superAdminUpgradePendingRow?.identifier === user.identifier
-                        && superAdminUpgradePendingRow.targetCategory === "trapit-pro-max";
-                      const hasPendingProRequest = user.pendingRequest?.requestedCategory === "trapit-pro";
-                      const hasPendingProMaxRequest = user.pendingRequest?.requestedCategory === "trapit-pro-max";
+                      const isSelectingPro = superAdminUpgradePendingRow?.identifier === user.identifier;
                       const hasPendingUpgradeRequest = Boolean(user.pendingRequest);
 
                       return (
                         <tr className={hasPendingUpgradeRequest ? "is-upgrade-requested" : undefined} key={user.identifier}>
                           <td>{index + 1}</td>
                           <td>
-                            <strong>{user.displayName || "—"}</strong>
+                            <button
+                              className="manage-upgrades-name-button"
+                              type="button"
+                              onClick={() => openWhatsAppChat(user.displayName || user.identifier, user.identifier)}
+                            >
+                              {user.displayName || "—"}
+                            </button>
                             {(() => {
                               const lastTenDigits = user.identifier.replace(/\D/g, "").slice(-10);
-                              const unread = whatsAppUnreadByPhone.find((entry) => entry.phone.slice(-10) === lastTenDigits);
+                              const unreadCount = whatsAppThreads.find((thread) => thread.phone.slice(-10) === lastTenDigits)?.unreadCount ?? 0;
 
-                              return unread ? (
-                                <button
-                                  aria-label={`${unread.unreadCount} unread WhatsApp message${unread.unreadCount === 1 ? "" : "s"}`}
-                                  className="whatsapp-unread-badge"
-                                  title="Open WhatsApp conversation"
-                                  type="button"
-                                  onClick={() => {
-                                    setWhatsAppInboxPhone(unread.phone);
-                                    setIsWhatsAppInboxOpen(true);
-                                  }}
-                                >
-                                  {unread.unreadCount}
-                                </button>
+                              return unreadCount ? (
+                                <span aria-label={`${unreadCount} unread WhatsApp message${unreadCount === 1 ? "" : "s"}`} className="whatsapp-unread-badge">
+                                  {unreadCount}
+                                </span>
                               ) : null;
                             })()}
                             <span className="assessment-log-detail muted-text">
@@ -8255,136 +7160,54 @@ export function AdminQuestionWorkspace({
                                 >
                                   Downgrade
                                 </button>
-                              ) : user.currentCategory === "trapit-pro" ? (
+                              ) : isSelectingPro ? (
                                 <>
-                                  {isSelectingProMax ? (
-                                    <>
-                                      <button
-                                        className="button small-button"
-                                        type="button"
-                                        onClick={() => void handleQuickAssignUserCategory(user.identifier, user.userSub, "trapit-pro-max", 3)}
-                                      >
-                                        3 months
-                                      </button>
-                                      <button
-                                        className="button small-button"
-                                        type="button"
-                                        onClick={() => void handleQuickAssignUserCategory(user.identifier, user.userSub, "trapit-pro-max", 12)}
-                                      >
-                                        12 months
-                                      </button>
-                                      <button
-                                        className="button-secondary small-button"
-                                        type="button"
-                                        onClick={() => setSuperAdminUpgradePendingRow(null)}
-                                      >
-                                        Cancel
-                                      </button>
-                                    </>
-                                  ) : (
-                                    <button
-                                      className="button small-button"
-                                      type="button"
-                                      onClick={() => setSuperAdminUpgradePendingRow({
-                                        identifier: user.identifier,
-                                        targetCategory: "trapit-pro-max",
-                                        userSub: user.userSub,
-                                      })}
-                                    >
-                                      {hasPendingProMaxRequest ? "+ Upgrade" : "Upgrade"}
-                                    </button>
-                                  )}
+                                  <button
+                                    className="button small-button"
+                                    type="button"
+                                    onClick={() => void handleQuickAssignUserCategory(user.identifier, user.userSub, "trapit-pro-max", 3)}
+                                  >
+                                    Pro: 3 months
+                                  </button>
+                                  <button
+                                    className="button small-button"
+                                    type="button"
+                                    onClick={() => void handleQuickAssignUserCategory(user.identifier, user.userSub, "trapit-pro-max", 12)}
+                                  >
+                                    Pro: 12 months
+                                  </button>
                                   <button
                                     className="button-secondary small-button"
                                     type="button"
-                                    onClick={() => void handleQuickAssignUserCategory(user.identifier, user.userSub, "trapit-normal", null)}
+                                    onClick={() => setSuperAdminUpgradePendingRow(null)}
                                   >
-                                    Downgrade
+                                    Cancel
                                   </button>
                                 </>
                               ) : (
-                                <>
-                                  {isSelectingPro ? (
-                                    <>
-                                      <button
-                                        className="button small-button"
-                                        type="button"
-                                        onClick={() => void handleQuickAssignUserCategory(user.identifier, user.userSub, "trapit-pro", 3)}
-                                      >
-                                        Pro: 3 months
-                                      </button>
-                                      <button
-                                        className="button small-button"
-                                        type="button"
-                                        onClick={() => void handleQuickAssignUserCategory(user.identifier, user.userSub, "trapit-pro", 12)}
-                                      >
-                                        Pro: 12 months
-                                      </button>
-                                      <button
-                                        className="button-secondary small-button"
-                                        type="button"
-                                        onClick={() => setSuperAdminUpgradePendingRow(null)}
-                                      >
-                                        Cancel
-                                      </button>
-                                    </>
-                                  ) : (
-                                    <button
-                                      className="button small-button"
-                                      type="button"
-                                      onClick={() => setSuperAdminUpgradePendingRow({
-                                        identifier: user.identifier,
-                                        targetCategory: "trapit-pro",
-                                        userSub: user.userSub,
-                                      })}
-                                    >
-                                      {hasPendingProRequest ? "+ Upgrade (Pro)" : "Upgrade (Pro)"}
-                                    </button>
-                                  )}
-                                  {isSelectingProMax ? (
-                                    <>
-                                      <button
-                                        className="button small-button"
-                                        type="button"
-                                        onClick={() => void handleQuickAssignUserCategory(user.identifier, user.userSub, "trapit-pro-max", 3)}
-                                      >
-                                        Pro Max: 3 months
-                                      </button>
-                                      <button
-                                        className="button small-button"
-                                        type="button"
-                                        onClick={() => void handleQuickAssignUserCategory(user.identifier, user.userSub, "trapit-pro-max", 12)}
-                                      >
-                                        Pro Max: 12 months
-                                      </button>
-                                      <button
-                                        className="button-secondary small-button"
-                                        type="button"
-                                        onClick={() => setSuperAdminUpgradePendingRow(null)}
-                                      >
-                                        Cancel
-                                      </button>
-                                    </>
-                                  ) : (
-                                    <button
-                                      className="button small-button"
-                                      type="button"
-                                      onClick={() => setSuperAdminUpgradePendingRow({
-                                        identifier: user.identifier,
-                                        targetCategory: "trapit-pro-max",
-                                        userSub: user.userSub,
-                                      })}
-                                    >
-                                      {hasPendingProMaxRequest ? "+ Upgrade (Pro max)" : "Upgrade (Pro max)"}
-                                    </button>
-                                  )}
-                                </>
+                                <button
+                                  className="button small-button"
+                                  type="button"
+                                  onClick={() => setSuperAdminUpgradePendingRow({
+                                    identifier: user.identifier,
+                                    targetCategory: "trapit-pro-max",
+                                    userSub: user.userSub,
+                                  })}
+                                >
+                                  {hasPendingUpgradeRequest ? "+ Upgrade (Pro)" : "Upgrade (Pro)"}
+                                </button>
                               )}
                             </div>
                           </td>
                         </tr>
                       );
                     })}
+                    <UnregisteredUserRows
+                      onOpenChat={openWhatsAppChat}
+                      registeredIdentifiers={categoryManagement.managedUsers.map((user) => user.identifier)}
+                      startIndex={categoryManagement.managedUsers.length}
+                      threads={whatsAppThreads}
+                    />
                   </tbody>
                 </table>
               </div>
@@ -8394,6 +7217,19 @@ export function AdminQuestionWorkspace({
           </div>
         </div>,
         document.body,
+      ) : null}
+
+      {isSuperAdmin && whatsAppChat ? (
+        <WhatsAppChatDrawer
+          key={whatsAppChat.phone}
+          name={whatsAppChat.name}
+          phone={whatsAppChat.phone}
+          onClose={() => {
+            setWhatsAppChat(null);
+            void refreshWhatsAppThreads();
+          }}
+          onUnreadChanged={refreshWhatsAppThreads}
+        />
       ) : null}
 
       {isContactUsOpen && typeof document !== "undefined" ? createPortal(
@@ -8523,21 +7359,8 @@ export function AdminQuestionWorkspace({
               </div>
             </section>
           ) : openSection === "apportion" ? (
-            <section className="panel workspace-card">
-              <div className="apportion-section-actions">
-                <button className="button-secondary workspace-primary-action" type="button" onClick={() => addApportionDraftCard()}>
-                  Search
-                </button>
-                <button className="button-secondary workspace-primary-action" type="button" onClick={() => setIsApportionBusinessPanelOpen(true)}>
-                  Business Panel
-                </button>
-                <button className="button-secondary workspace-primary-action" type="button" onClick={() => setIsMyAppointmentsOpen(true)}>
-                  My Appointments
-                </button>
-              </div>
-
-              {isMyAppointmentsOpen ? <MyAppointmentsDrawer onClose={() => setIsMyAppointmentsOpen(false)} /> : null}
-
+            // Only reached for the Business Panel on the Bookings page; the Apportion tab goes there.
+            <>
               {isApportionBusinessPanelOpen ? createPortal(
                 <div className="apportion-modal-overlay" role="presentation" onClick={() => setIsApportionBusinessPanelOpen(false)}>
                   <div
@@ -8553,6 +7376,7 @@ export function AdminQuestionWorkspace({
                         <h2 className="section-title" id="apportion-business-panel-title">{showHeaderBusinessActions ? <a href={getApportionAccessUrl(businessAppointmentShareCode ?? workspaceBranding?.appointmentShareCode ?? "")} rel="noreferrer" target="_blank">{brandingInstituteName || "Business Panel"}</a> : (hasPersonalBusinessConfigured && !adminDelegated ? brandingInstituteName : "") || "Business Panel"}</h2>
                       </div>
                       {businessLinkActions}
+                      <a className="button-secondary small-button apportion-drawer-dashboard" href="/user">My Dashboard</a>
                       <FloatingWindowCloseButton label="Close Business Panel" onClick={() => setIsApportionBusinessPanelOpen(false)} />
                     </div>
                     {businessQrError ? <p className="form-error business-qr-error" role="alert">{businessQrError}</p> : null}
@@ -8581,90 +7405,14 @@ export function AdminQuestionWorkspace({
                       personalBusinessFooter={businessPanelFooter}
                       onUpgrade={() => {
                         setIsApportionBusinessPanelOpen(false);
-                        if (effectiveUserCategory === "trapit-normal") {
-                          openUpgradePanel({
-                            featureLabel: "Business Panel",
-                            message: "Upgrade to Pro or Pro max",
-                            showProButton: true,
-                            showProMaxButton: true,
-                            targetCategory: "trapit-pro",
-                          });
-                        } else {
-                          openUpgradePanel({
-                            featureLabel: "Business Panel",
-                            message: "Upgrade to Pro max",
-                            showProButton: false,
-                            showProMaxButton: true,
-                            targetCategory: "trapit-pro-max",
-                          });
-                        }
+                        openUpgradePanel(proUpgradePrompt("Business Panel"));
                       }}
                     />
                   </div>
                 </div>,
                 document.body,
               ) : null}
-
-              {isApportionAddAppointmentOpen ? (
-                <ApportionBusinessSearch businesses={availableApportionBusinesses} onClose={closeApportionSearch} />
-              ) : null}
-
-              <article className="apportion-appointment-log-section">
-                <div className="question-head">
-                  <strong>Appointment log</strong>
-                  <div className="inline-actions apportion-log-head-actions">
-                    <span className="status-chip">{combinedApportionAppointments.length + apportionInvitations.filter((entry) => entry.status !== "accepted").length}</span>
-                  </div>
-                </div>
-                {true ? (
-                  <div className="notification-panel-list">
-                    <ApportionAppointmentLog
-                      appointments={combinedApportionAppointments}
-                      invitations={apportionInvitations}
-                      currentIdentifier={currentAdminIdentifier}
-                      formatDateTime={formatShortDateTimeIst}
-                      getStatusHelper={(appointment) => {
-                        if (appointment.scope === "owner" || !appointment.justAddToList) return null;
-                        return getRequesterQueueStatusLabel({
-                          currentStatus: appointment.currentStatus,
-                          queuePosition: appointment.queuePosition,
-                          serviceDateKey: appointment.serviceDateKey,
-                          startsAt: appointment.startsAt,
-                          queueExpiresAt: appointment.queueExpiresAt,
-                        }).helperText;
-                      }}
-                      getStatusLabel={(appointment) => {
-                        if (appointment.currentStatus === "delayed") return "Delayed";
-                        if (appointment.sourceInvitationId && (appointment.currentStatus === "pending" || appointment.currentStatus === "pushed-back")) return "Accepted";
-                        const requesterStatus = getRequesterQueueStatusLabel({
-                          currentStatus: appointment.currentStatus,
-                          queuePosition: appointment.queuePosition,
-                          serviceDateKey: appointment.serviceDateKey,
-                          startsAt: appointment.startsAt,
-                          queueExpiresAt: appointment.queueExpiresAt,
-                        });
-                        return appointment.scope === "owner" && isActiveApportionStatus(appointment.currentStatus)
-                          ? requesterStatus.label === "Scheduled" ? "Scheduled" : appointment.queuePosition === 1 ? "Move in" : "Pending"
-                          : appointment.scope === "owner" ? getApportionStatusLabel(appointment.currentStatus) : requesterStatus.label;
-                      }}
-                      initialAppointmentId={initialAppointmentId}
-                      isUpdating={isApportionUpdating}
-                      isActive={isActiveApportionStatus}
-                      isRequester={(appointment) => participantIdentifiersMatch(appointment.requesterIdentifier, currentAdminIdentifier ?? "")}
-                      onAction={({ action, appointmentId }) => {
-                        if (action === "cancel") {
-                          return handleCancelApportionAppointment(appointmentId);
-                        } else {
-                          return handleApportionAction(appointmentId, action, { requiresConfirmation: action === "reject" });
-                        }
-                      }}
-                      onCancel={handleCancelApportionAppointment}
-                      onRefresh={() => loadWorkspace({ silent: true })}
-                    />
-                  </div>
-                ) : null}
-              </article>
-            </section>
+            </>
           ) : openSection === "manage-groups" ? (
             <section className="panel workspace-card groups-management-page">
               <div className="apportion-section-actions groups-page-header">
@@ -8692,30 +7440,18 @@ export function AdminQuestionWorkspace({
                         <th>Admin</th>
                         <th>Action</th>
                         <th>Attendance</th>
-                        <th>Payment</th>
                       </tr>
                     </thead>
                     <tbody>
                       {joinedGroupMemberships.length ? (
                         joinedGroupMemberships.map((record, index) => {
                           const offsetWeeks = groupAttendanceOffsetByRecordId[record.id] ?? 0;
-                          const paymentOffsetMonths = groupPaymentOffsetByRecordId[record.id] ?? 0;
                           const joinedGroupObj = participantGroups.find((entry) => entry.id === record.groupId);
                           const isAttendanceEnabled = Boolean(joinedGroupObj?.attendanceTrackingEnabled);
-                          const isPaymentEnabled = Boolean(
-                            joinedGroupObj?.paymentTrackingEnabled
-                            && (joinedGroupObj?.monthlyPaymentAmountInr ?? 0) > 0
-                            && joinedGroupObj?.creatorPayoutReady !== false,
-                          );
-                          const monthlyFeeInr = joinedGroupObj?.monthlyPaymentAmountInr ?? 0;
-                          const { leaveDateKey: memberLeaveDateKey, leaveMonthKey: memberLeaveMonthKey } = getMemberLeaveCutoffKeys(record);
+                          const { leaveDateKey: memberLeaveDateKey } = getMemberLeaveCutoffKeys(record);
                           const attendanceWindow = buildGroupAttendanceCalendarWindow(
                             offsetWeeks,
                             joinedGroupObj?.createdAt ?? record.createdAt,
-                          );
-                          const paymentWindow = buildGroupPaymentCalendarWindow(
-                            paymentOffsetMonths,
-                            record.joinedAt ?? record.createdAt,
                           );
                           const hasMarkedGroupAdmins = Boolean(
                             (joinedGroupObj?.adminIdentifiers ?? []).some(
@@ -8891,107 +7627,6 @@ export function AdminQuestionWorkspace({
                                     </div>
                                   ) : null}
                                 </td>
-                                <td className="group-attendance-column-cell group-payment-column-cell">
-                                  {isPaymentEnabled ? (
-                                    <div className="group-attendance-strip group-payment-strip">
-                                      <button
-                                        aria-label="Previous payment months"
-                                        className="button-secondary small-button"
-                                        disabled={!paymentWindow.canGoPrevious}
-                                        type="button"
-                                        onClick={() =>
-                                          setGroupPaymentOffsetByRecordId((current) => ({
-                                            ...current,
-                                            [record.id]: paymentWindow.clampedOffsetMonths - 1,
-                                          }))
-                                        }
-                                      >
-                                        ◀
-                                      </button>
-                                      <div className="group-attendance-days group-payment-months">
-                                        {paymentWindow.months.map((month) => {
-                                          const isPostLeaveMonth = Boolean(memberLeaveMonthKey && month.monthKey >= memberLeaveMonthKey);
-                                          const paidRecord = isPostLeaveMonth ? null : (record.paymentsByMonthKey?.[month.monthKey] ?? null);
-                                          const paidDateLabel = paidRecord?.paidAt
-                                            ? new Date(paidRecord.paidAt).toLocaleDateString("en-IN", {
-                                                day: "2-digit",
-                                                month: "short",
-                                              })
-                                            : null;
-                                          const slotKey = `${record.id}:${month.monthKey}`;
-                                          const pendingCumulativeMonths = !isPostLeaveMonth && !paidRecord && !month.isBeforeBoundary
-                                            ? getPendingMonthsUpToTarget(record, joinedGroupObj?.createdAt, month.monthKey)
-                                            : [];
-                                          const cumulativeAmountInr = Math.max(1, pendingCumulativeMonths.length) * monthlyFeeInr;
-                                          const isCumulativeMultiMonth = pendingCumulativeMonths.length > 1;
-
-                                          return isPostLeaveMonth ? (
-                                            <button
-                                              className="group-attendance-day group-payment-month is-payable is-inactive-post-leave"
-                                              disabled
-                                              key={slotKey}
-                                              type="button"
-                                            >
-                                              <span className="group-attendance-day-weekday">{month.monthLabel}</span>
-                                              <strong>₹{monthlyFeeInr}</strong>
-                                              <small>Inactive</small>
-                                            </button>
-                                          ) : paidRecord ? (
-                                            <span
-                                              className="group-attendance-day group-payment-month is-present"
-                                              key={slotKey}
-                                            >
-                                              <span className="group-attendance-day-weekday">{month.monthLabel}</span>
-                                              <strong>₹{paidRecord.amountInr}</strong>
-                                              <small>{paidDateLabel}</small>
-                                            </span>
-                                          ) : (
-                                            <button
-                                              className="group-attendance-day group-payment-month is-payable"
-                                              disabled={
-                                                record.status !== "member"
-                                                || month.isBeforeBoundary
-                                                || isProcessingGroupPaymentKey === slotKey
-                                              }
-                                              key={slotKey}
-                                              title={
-                                                isCumulativeMultiMonth
-                                                  ? `Includes ${pendingCumulativeMonths.length} pending months (${pendingCumulativeMonths.join(", ")}) — Total ₹${cumulativeAmountInr}`
-                                                  : undefined
-                                              }
-                                              type="button"
-                                              onClick={() => openGroupPayCommitPrompt(record, month.monthKey, isCumulativeMultiMonth ? cumulativeAmountInr : monthlyFeeInr)}
-                                            >
-                                              <span className="group-attendance-day-weekday">{month.monthLabel}</span>
-                                              <strong>₹{isCumulativeMultiMonth ? cumulativeAmountInr : monthlyFeeInr}</strong>
-                                              <small>
-                                                {isProcessingGroupPaymentKey === slotKey
-                                                  ? "..."
-                                                  : isCumulativeMultiMonth
-                                                    ? `Pay (${pendingCumulativeMonths.length}m)`
-                                                    : "Pay"}
-                                              </small>
-                                            </button>
-                                          );
-                                        })}
-                                      </div>
-                                      <button
-                                        aria-label="Next payment months"
-                                        className="button-secondary small-button"
-                                        disabled={!paymentWindow.canGoNext}
-                                        type="button"
-                                        onClick={() =>
-                                          setGroupPaymentOffsetByRecordId((current) => ({
-                                            ...current,
-                                            [record.id]: paymentWindow.clampedOffsetMonths + 1,
-                                          }))
-                                        }
-                                      >
-                                        ▶
-                                      </button>
-                                    </div>
-                                  ) : null}
-                                </td>
                               </tr>
                             </Fragment>
                           );
@@ -9072,14 +7707,9 @@ export function AdminQuestionWorkspace({
                         : [];
 
                       const isAttendanceEnabled = Boolean(group.attendanceTrackingEnabled);
-                      const isPaymentEnabled = Boolean(
-                        group.paymentTrackingEnabled && (group.monthlyPaymentAmountInr ?? 0) > 0,
-                      );
-                      const extraGroupColumns = (isAttendanceEnabled ? 1 : 0) + (isPaymentEnabled ? 1 : 0);
+                      const extraGroupColumns = isAttendanceEnabled ? 1 : 0;
                       const creatorOffsetWeeks = groupAttendanceOffsetByRecordId[group.id] ?? 0;
                       const creatorAttendanceWindow = buildGroupAttendanceCalendarWindow(creatorOffsetWeeks, group.createdAt);
-                      const groupPaymentOffsetMonths = groupPaymentOffsetByRecordId[group.id] ?? 0;
-                      const groupPaymentWindow = buildGroupPaymentCalendarWindow(groupPaymentOffsetMonths, group.createdAt);
 
                       return (
                         <div className="leaderboard-table-wrap workspace-result-table-wrap created-group-table-wrap" key={group.id}>
@@ -9126,15 +7756,6 @@ export function AdminQuestionWorkspace({
                                           onClick={() => handleToggleGroupAttendanceTracking(group.id, !isAttendanceEnabled)}
                                         >
                                           Attendance
-                                        </button>
-                                        <button
-                                          aria-pressed={isPaymentEnabled}
-                                          className={isPaymentEnabled ? "button small-button" : "button-secondary small-button"}
-                                          disabled={isMutating}
-                                          type="button"
-                                          onClick={() => handleOpenGroupPaymentPrompt(group)}
-                                        >
-                                          {isPaymentEnabled ? `Payment (₹${group.monthlyPaymentAmountInr}/mo)` : "Payment"}
                                         </button>
                                       </>
                                     ) : null}
@@ -9218,7 +7839,6 @@ export function AdminQuestionWorkspace({
                                 <th>Member Details</th>
                                 <th>Action</th>
                                 {isAttendanceEnabled ? <th>Attendance</th> : null}
-                                {isPaymentEnabled ? <th>Payment</th> : null}
                               </tr>
                             </thead>
                             <tbody>
@@ -9286,51 +7906,6 @@ export function AdminQuestionWorkspace({
                                           setGroupAttendanceOffsetByRecordId((current) => ({
                                             ...current,
                                             [group.id]: Math.min(0, creatorAttendanceWindow.clampedOffsetWeeks + 1),
-                                          }))
-                                        }
-                                      >
-                                        ▶
-                                      </button>
-                                    </div>
-                                  </td>
-                                ) : null}
-                                {isPaymentEnabled ? (
-                                  <td className="group-attendance-column-cell group-payment-column-cell">
-                                    <div className="group-attendance-strip group-payment-strip">
-                                      <button
-                                        aria-label="Previous payment months"
-                                        className="button-secondary small-button"
-                                        disabled={!groupPaymentWindow.canGoPrevious}
-                                        type="button"
-                                        onClick={() =>
-                                          setGroupPaymentOffsetByRecordId((current) => ({
-                                            ...current,
-                                            [group.id]: groupPaymentWindow.clampedOffsetMonths - 1,
-                                          }))
-                                        }
-                                      >
-                                        ◀
-                                      </button>
-                                      <div className="group-attendance-days group-payment-months">
-                                        {groupPaymentWindow.months.map((month) => (
-                                          <span
-                                            className="group-attendance-day group-payment-month"
-                                            key={`${creatorRecord.id}-${month.monthKey}`}
-                                          >
-                                            <span className="group-attendance-day-weekday">{month.monthLabel}</span>
-                                            <small>Creator</small>
-                                          </span>
-                                        ))}
-                                      </div>
-                                      <button
-                                        aria-label="Next payment months"
-                                        className="button-secondary small-button"
-                                        disabled={!groupPaymentWindow.canGoNext}
-                                        type="button"
-                                        onClick={() =>
-                                          setGroupPaymentOffsetByRecordId((current) => ({
-                                            ...current,
-                                            [group.id]: groupPaymentWindow.clampedOffsetMonths + 1,
                                           }))
                                         }
                                       >
@@ -9503,99 +8078,6 @@ export function AdminQuestionWorkspace({
                                                 setGroupAttendanceOffsetByRecordId((current) => ({
                                                   ...current,
                                                   [group.id]: Math.min(0, attendanceWindow.clampedOffsetWeeks + 1),
-                                                }))
-                                              }
-                                            >
-                                              ▶
-                                            </button>
-                                          </div>
-                                        </td>
-                                      ) : null}
-                                      {isPaymentEnabled ? (
-                                        <td className="group-attendance-column-cell group-payment-column-cell">
-                                          <div className="group-attendance-strip group-payment-strip">
-                                            <button
-                                              aria-label="Previous payment months"
-                                              className="button-secondary small-button"
-                                              disabled={!groupPaymentWindow.canGoPrevious}
-                                              type="button"
-                                              onClick={() =>
-                                                setGroupPaymentOffsetByRecordId((current) => ({
-                                                  ...current,
-                                                  [group.id]: groupPaymentWindow.clampedOffsetMonths - 1,
-                                                }))
-                                              }
-                                            >
-                                              ◀
-                                            </button>
-                                            <div className="group-attendance-days group-payment-months">
-                                              {groupPaymentWindow.months.map((month) => {
-                                                const { leaveMonthKey } = getMemberLeaveCutoffKeys(record);
-                                                const isPostLeaveMonth = Boolean(leaveMonthKey && month.monthKey >= leaveMonthKey);
-                                                const paidRecord = isPostLeaveMonth ? null : (record.paymentsByMonthKey?.[month.monthKey] ?? null);
-                                                const paidDateLabel = paidRecord?.paidAt
-                                                  ? new Date(paidRecord.paidAt).toLocaleDateString("en-IN", {
-                                                      day: "2-digit",
-                                                      month: "short",
-                                                    })
-                                                  : null;
-                                                const isSettledPayment = Boolean(paidRecord) && (paidRecord?.settlementStatus === undefined || paidRecord?.settlementStatus === "settled");
-                                                const todayForPayments = new Date();
-                                                const currentPaymentMonthKey = `${todayForPayments.getFullYear()}-${String(todayForPayments.getMonth() + 1).padStart(2, "0")}`;
-                                                const isPastUnpaid = !paidRecord && !isPostLeaveMonth && month.monthKey < currentPaymentMonthKey;
-                                                const paymentCellContent = (
-                                                  <>
-                                                    <span className="group-attendance-day-weekday">{month.monthLabel}</span>
-                                                    <strong>₹{paidRecord ? paidRecord.amountInr : (group.monthlyPaymentAmountInr ?? 0)}</strong>
-                                                    {isPostLeaveMonth ? (
-                                                      <small>Inactive</small>
-                                                    ) : paidRecord ? (
-                                                      isSettledPayment ? (
-                                                        <strong aria-label="Settled" className="group-payment-indicator is-settled">✓</strong>
-                                                      ) : (
-                                                        <span aria-label="Processing" className="group-payment-indicator is-processing" role="status" />
-                                                      )
-                                                    ) : (
-                                                      <strong aria-label="Unpaid" className={`group-payment-indicator ${isPastUnpaid ? "is-overdue" : "is-upcoming"}`}>✕</strong>
-                                                    )}
-                                                  </>
-                                                );
-                                                return paidRecord ? (
-                                                  <button
-                                                    className="group-attendance-day group-payment-month is-present"
-                                                    key={`${record.id}-${month.monthKey}`}
-                                                    title="View payment status"
-                                                    type="button"
-                                                    onClick={() =>
-                                                      setGroupPaymentDetail({
-                                                        groupName: group.name,
-                                                        memberLabel: record.userLabel,
-                                                        monthLabel: month.monthLabel,
-                                                        payment: paidRecord,
-                                                      })
-                                                    }
-                                                  >
-                                                    {paymentCellContent}
-                                                  </button>
-                                                ) : (
-                                                  <span
-                                                    className={`group-attendance-day group-payment-month${isPostLeaveMonth ? " is-inactive-post-leave" : ""}`}
-                                                    key={`${record.id}-${month.monthKey}`}
-                                                  >
-                                                    {paymentCellContent}
-                                                  </span>
-                                                );
-                                              })}
-                                            </div>
-                                            <button
-                                              aria-label="Next payment months"
-                                              className="button-secondary small-button"
-                                              disabled={!groupPaymentWindow.canGoNext}
-                                              type="button"
-                                              onClick={() =>
-                                                setGroupPaymentOffsetByRecordId((current) => ({
-                                                  ...current,
-                                                  [group.id]: groupPaymentWindow.clampedOffsetMonths + 1,
                                                 }))
                                               }
                                             >
@@ -10904,294 +9386,17 @@ export function AdminQuestionWorkspace({
       ) : null}
 
       {openSection === "poll-questions" ? (
-        <div className="apportion-modal-overlay" role="presentation" onClick={() => setOpenSection("history")}>
-          <div aria-labelledby="poll-questions-drawer-title" className="apportion-floating-drawer panel" role="dialog" onClick={(event) => event.stopPropagation()}>
-            <div className="workspace-overflow-head">
-              <h2 id="poll-questions-drawer-title">Add Poll Questions</h2>
-              <FloatingWindowCloseButton label="Close Poll Questions" onClick={() => setOpenSection("history")} />
-            </div>
-        <div className="form-stack">
-          <div className="question-bank-summary">
-            <div>
-              <strong>OCR import</strong>
-              <p className="muted-text question-bank-summary-copy">
-                Use the same OCR workflow as tests to preview and clean poll questions before saving them.
-              </p>
-            </div>
-            <button
-              className="button-secondary small-button"
-              type="button"
-              onClick={() => setIsPollOcrImportOpen((currentState) => !currentState)}
-            >
-              {isPollOcrImportOpen ? "Hide OCR import" : "Show OCR import"}
-            </button>
-          </div>
-
-          {isPollOcrImportOpen ? (
-            <div className="form-stack import-card">
-              <div className="section-head">
-                <div>
-                  <p className="eyebrow">OCR import</p>
-                  <h2 className="section-title">Import and preview poll questions</h2>
-                </div>
-                <div className="form-stack">
-                  <p className="muted-text">
-                    If the poll questions are on paper or already in text, send the photo or text to AI and use this exact prompt.
-                  </p>
-                  <div className="field textarea-field">
-                    <label htmlFor="poll-ai-prompt">AI prompt</label>
-                    <textarea id="poll-ai-prompt" readOnly value={POLL_OCR_PROMPT} />
-                  </div>
-                </div>
-              </div>
-
-              <div className="field textarea-field">
-                <label htmlFor="poll-import-text">OCR text</label>
-                <textarea
-                  id="poll-import-text"
-                  placeholder={POLL_OCR_EXAMPLE}
-                  value={pollImportText}
-                  onChange={(event) => setPollImportText(event.target.value)}
-                />
-              </div>
-
-              {pollImportFeedback ? <p className="muted-text">{pollImportFeedback}</p> : null}
-              <div className="inline-actions">
-                <button className="button" disabled={isPollImporting || isMutating} type="button" onClick={handlePreviewPollImport}>
-                  Preview import
-                </button>
-                <button
-                  className="button-secondary"
-                  disabled={!pollImportPreview?.validCount || isMutating}
-                  type="button"
-                  onClick={handleCommitPollImport}
-                >
-                  Import valid poll questions
-                </button>
-                <button
-                  className="button-secondary"
-                  disabled={!pollImportPreview?.validCount || isMutating}
-                  type="button"
-                  onClick={handleKeepValidPollBlocks}
-                >
-                  Keep valid blocks only
-                </button>
-              </div>
-
-              {pollImportPreview ? (
-                <div className="import-preview-list">
-                  <div className="import-summary">
-                    <strong>{pollImportPreview.validCount}</strong>
-                    <span>valid</span>
-                    <strong>{pollImportPreview.invalidCount}</strong>
-                    <span>need fixes</span>
-                    <strong>{pollImportPreview.totalCount}</strong>
-                    <span>total blocks</span>
-                  </div>
-
-                  {pollImportPreview.candidates.map((candidate, index) => (
-                    <article className="question-card" key={candidate.id}>
-                      <div className="question-head">
-                        <strong>Imported block {index + 1}</strong>
-                        <span className={candidate.valid ? "status-chip success" : "status-chip warning"}>
-                          {candidate.valid ? "Ready" : "Needs cleanup"}
-                        </span>
-                      </div>
-                      <p>{candidate.draft.prompt || "Prompt missing"}</p>
-                      {candidate.draft.options.length ? (
-                        <ol className="question-options">
-                          {candidate.draft.options.map((option, optionIndex) => (
-                            <li key={`${candidate.id}-${optionIndex}`}>{option}</li>
-                          ))}
-                        </ol>
-                      ) : null}
-                      {candidate.issues.length ? (
-                        <ul className="issue-list">
-                          {candidate.issues.map((issue, issueIndex) => (
-                            <li key={`${candidate.id}-issue-${issueIndex}`}>{issue.message}</li>
-                          ))}
-                        </ul>
-                      ) : null}
-                    </article>
-                  ))}
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-
-          {pollFeedback ? <p className="muted-text">{pollFeedback}</p> : null}
-
-          {pollQuestions.length ? (
-            <div className="question-card">
-              <div className="question-head">
-                <strong>Saved poll questions</strong>
-                <div className="inline-actions">
-                  <label className="radio-chip">
-                    <input
-                      checked={areAllPollQuestionsSelected}
-                      disabled={!pollQuestions.length}
-                      type="checkbox"
-                      onChange={handleToggleSelectAllPollQuestions}
-                    />
-                    Select all
-                  </label>
-                  <button
-                    className="button-secondary small-button"
-                    disabled={!selectedVisiblePollQuestionIds.length || isMutating}
-                    type="button"
-                    onClick={handleDeleteSelectedPollQuestions}
-                  >
-                    Remove selected
-                  </button>
-                  <span className="status-chip success">{pollQuestions.length}</span>
-                </div>
-              </div>
-              <div className="question-list" hidden>
-                {pollQuestions.map((question, index) => (
-                  <article className="question-card nested-card compact-question-card" key={question.id}>
-                    <div className="question-head compact-question-head">
-                      <div className="inline-actions">
-                        <label className="radio-chip">
-                          <input
-                            checked={selectedPollQuestionIds.includes(question.id)}
-                            type="checkbox"
-                            onChange={() => togglePollQuestionSelection(question.id)}
-                          />
-                          Select
-                        </label>
-                        <strong>Q{index + 1}</strong>
-                        {question.topic ? <span className="status-chip warning">{question.topic}</span> : null}
-                      </div>
-                      <div className="inline-actions">
-                        <button
-                          className="button-secondary small-button"
-                          disabled={isMutating}
-                          type="button"
-                          onClick={() =>
-                            editingPollQuestionId === question.id
-                              ? handleCancelEditingPollQuestion()
-                              : handleStartEditingPollQuestion(question)
-                          }
-                        >
-                          {editingPollQuestionId === question.id ? "Cancel" : "Edit"}
-                        </button>
-                        <button
-                          className="button-secondary small-button"
-                          disabled={isMutating}
-                          type="button"
-                          onClick={() => handleDeletePollQuestion(question.id)}
-                        >
-                          Delete
-                        </button>
-                      </div>
-                    </div>
-                    {editingPollQuestionId === question.id && editingPollQuestionDraft ? (
-                      <div className="form-stack">
-                        <div className="field compact-field">
-                          <label htmlFor={`edit-poll-topic-${question.id}`}>Topic</label>
-                          <input
-                            id={`edit-poll-topic-${question.id}`}
-                            value={editingPollQuestionDraft.topic}
-                            onChange={(event) =>
-                              setEditingPollQuestionDraft((currentDraft) =>
-                                currentDraft
-                                  ? {
-                                      ...currentDraft,
-                                      topic: event.target.value,
-                                    }
-                                  : currentDraft,
-                              )
-                            }
-                          />
-                        </div>
-                        <div className="field textarea-field">
-                          <label htmlFor={`edit-poll-question-${question.id}`}>Question</label>
-                          <textarea
-                            id={`edit-poll-question-${question.id}`}
-                            value={editingPollQuestionDraft.prompt}
-                            onChange={(event) =>
-                              setEditingPollQuestionDraft((currentDraft) =>
-                                currentDraft
-                                  ? {
-                                      ...currentDraft,
-                                      prompt: event.target.value,
-                                    }
-                                  : currentDraft,
-                              )
-                            }
-                          />
-                        </div>
-
-                        <div className="inline-actions">
-                          {[2, 3, 4, 5].map((optionCount) => (
-                            <button
-                              className={editingPollQuestionDraft.options.length === optionCount ? "button" : "button-secondary"}
-                              key={`${question.id}-poll-option-count-${optionCount}`}
-                              type="button"
-                              onClick={() => handleEditablePollOptionCountChange(optionCount)}
-                            >
-                              {optionCount} options
-                            </button>
-                          ))}
-                        </div>
-
-                        <div className="option-list">
-                          {editingPollQuestionDraft.options.map((option, optionIndex) => (
-                            <div className="option-editor" key={`${question.id}-edit-poll-option-${optionIndex}`}>
-                              <div className="field">
-                                <label htmlFor={`${question.id}-edit-poll-option-${optionIndex}`}>
-                                  Option {optionIndex + 1}
-                                </label>
-                                <input
-                                  id={`${question.id}-edit-poll-option-${optionIndex}`}
-                                  value={option}
-                                  onChange={(event) => updateEditablePollOption(optionIndex, event.target.value)}
-                                />
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-
-                        <div className="inline-actions">
-                          <button
-                            className="button"
-                            disabled={isMutating}
-                            type="button"
-                            onClick={() => handleSaveEditedPollQuestion(question.id)}
-                          >
-                            Save changes
-                          </button>
-                          <button
-                            className="button-secondary"
-                            disabled={isMutating}
-                            type="button"
-                            onClick={handleCancelEditingPollQuestion}
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      </div>
-                    ) : (
-                      <>
-                        <p className="compact-question-prompt">{question.prompt}</p>
-                        <ol className="question-options compact-question-options">
-                          {question.options.map((option, optionIndex) => (
-                            <li key={`${question.id}-${optionIndex}`}>{option}</li>
-                          ))}
-                        </ol>
-                        <p className="muted-text compact-question-meta">
-                          Updated {formatShortDate(question.updatedAt)}
-                        </p>
-                      </>
-                    )}
-                  </article>
-                ))}
-              </div>
-            </div>
-          ) : null}
-        </div>
-          </div>
-        </div>
+        <PollQuestionPool
+          compressImage={compressQuestionImageFile}
+          feedback={pollFeedback}
+          isBusy={isMutating}
+          questions={pollQuestions}
+          onClose={() => setOpenSection("history")}
+          onDelete={handleDeletePollQuestion}
+          onRestore={(questionId) => void runPollQuestionAction({ mode: "restore-question", questionId }, "Poll question restored.")}
+          onSave={(questionId, draft) => runPollQuestionAction({ draft, mode: "update-question", questionId }, "Poll question saved.")}
+          onTag={(questionId, isTagged) => void runPollQuestionAction({ isTagged, mode: "tag-question", questionId }, isTagged ? "Poll question tagged." : "Poll question untagged.")}
+        />
       ) : null}
 
       {openSection === "poll-schedule" ? (
@@ -11211,12 +9416,12 @@ export function AdminQuestionWorkspace({
             onToggle={() => setIsPollAddQuestionOpen((current) => !current)}
           >
             <div className="form-stack">
+              <div className="inline-actions">
+                <button className="button-secondary small-button" type="button" onClick={() => handleMenuSectionSelection("poll-questions")}>Question Pool</button>
+              </div>
               <div className="question-bank-summary">
                 <div>
                   <strong>OCR import</strong>
-                  <p className="muted-text question-bank-summary-copy">
-                    Use the same OCR workflow as tests to preview and clean poll questions before saving them.
-                  </p>
                 </div>
                 <button
                   className="button-secondary small-button"
@@ -11234,14 +9439,9 @@ export function AdminQuestionWorkspace({
                       <p className="eyebrow">OCR import</p>
                       <h2 className="section-title">Import and preview poll questions</h2>
                     </div>
-                    <div className="form-stack">
-                      <p className="muted-text">
-                        If the poll questions are on paper or already in text, send the photo or text to AI and use this exact prompt.
-                      </p>
-                      <div className="field textarea-field">
-                        <label htmlFor="poll-ai-prompt">AI prompt</label>
-                        <textarea id="poll-ai-prompt" readOnly value={POLL_OCR_PROMPT} />
-                      </div>
+                    <div className="field textarea-field">
+                      <label htmlFor="poll-ai-prompt">AI prompt</label>
+                      <textarea id="poll-ai-prompt" readOnly value={POLL_OCR_PROMPT} />
                     </div>
                   </div>
 
@@ -11320,110 +9520,6 @@ export function AdminQuestionWorkspace({
               ) : null}
 
               {pollFeedback ? <p className="muted-text">{pollFeedback}</p> : null}
-
-              <div className="field form-stack">
-                <div className="question-head">
-                  <strong>Type additional poll questions</strong>
-                </div>
-                {pollScheduleTypedDrafts.length ? (
-                  <div className="question-list">
-                    {pollScheduleTypedDrafts.map((draft, draftIndex) => (
-                      <article className="question-card nested-card form-stack" key={`typed-poll-draft-${draftIndex}`}>
-                        <div className="question-head">
-                          <strong>Typed question {draftIndex + 1}</strong>
-                          <button
-                            className="button-secondary small-button"
-                            type="button"
-                            onClick={() => handleRemoveTypedPollScheduleDraft(draftIndex)}
-                          >
-                            Remove
-                          </button>
-                        </div>
-                        <div className="field compact-field">
-                          <label htmlFor={`typed-poll-topic-${draftIndex}`}>Topic</label>
-                          <input
-                            id={`typed-poll-topic-${draftIndex}`}
-                            placeholder="Parent feedback"
-                            value={draft.topic}
-                            onChange={(event) =>
-                              handleUpdateTypedPollScheduleDraft(draftIndex, (currentDraft) => ({
-                                ...currentDraft,
-                                topic: event.target.value,
-                              }))
-                            }
-                          />
-                        </div>
-                        <div className="field compact-field">
-                          <label htmlFor={`typed-poll-prompt-${draftIndex}`}>Question</label>
-                          <input
-                            id={`typed-poll-prompt-${draftIndex}`}
-                            placeholder="How satisfied are you with the event?"
-                            value={draft.prompt}
-                            onChange={(event) =>
-                              handleUpdateTypedPollScheduleDraft(draftIndex, (currentDraft) => ({
-                                ...currentDraft,
-                                prompt: event.target.value,
-                              }))
-                            }
-                          />
-                        </div>
-                        <div className="form-stack">
-                          {draft.options.map((option, optionIndex) => (
-                            <div className="field compact-field" key={`typed-poll-option-${draftIndex}-${optionIndex}`}>
-                              <label htmlFor={`typed-poll-option-${draftIndex}-${optionIndex}`}>Option {optionIndex + 1}</label>
-                              <div className="inline-actions">
-                                <input
-                                  id={`typed-poll-option-${draftIndex}-${optionIndex}`}
-                                  placeholder={`Option ${optionIndex + 1}`}
-                                  value={option}
-                                  onChange={(event) =>
-                                    handleUpdateTypedPollScheduleDraft(draftIndex, (currentDraft) => ({
-                                      ...currentDraft,
-                                      options: currentDraft.options.map((currentOption, currentIndex) =>
-                                        currentIndex === optionIndex ? event.target.value : currentOption,
-                                      ),
-                                    }))
-                                  }
-                                />
-                                {draft.options.length > 2 ? (
-                                  <button
-                                    className="button-secondary small-button"
-                                    type="button"
-                                    onClick={() =>
-                                      handleUpdateTypedPollScheduleDraft(draftIndex, (currentDraft) => ({
-                                        ...currentDraft,
-                                        options: currentDraft.options.filter((_, currentIndex) => currentIndex !== optionIndex),
-                                      }))
-                                    }
-                                  >
-                                    Remove option
-                                  </button>
-                                ) : null}
-                              </div>
-                            </div>
-                          ))}
-                          <div className="inline-actions">
-                            <button
-                              className="button-secondary small-button"
-                              type="button"
-                              onClick={() =>
-                                handleUpdateTypedPollScheduleDraft(draftIndex, (currentDraft) => ({
-                                  ...currentDraft,
-                                  options: [...currentDraft.options, ""],
-                                }))
-                              }
-                            >
-                              Add option
-                            </button>
-                          </div>
-                        </div>
-                      </article>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="muted-text">Use Add question if you want to type new poll questions while scheduling.</p>
-                )}
-              </div>
             </div>
           </CollapsibleWorkspaceSection>
 
@@ -11485,145 +9581,56 @@ export function AdminQuestionWorkspace({
             ) : null}
 
             <div className="field">
-              <label>Select Questions</label>
-              <div className="selection-grid">
-                {pollQuestions.map((question) => (
-                  <button
-                    aria-pressed={pollScheduleQuestionIds.includes(question.id)}
-                    className="business-choice-button poll-choice-card poll-select-card"
-                    key={`poll-question-select-${question.id}`}
-                    type="button"
-                    onClick={() =>
-                      setPollScheduleQuestionIds((currentIds) => toggleArrayValue(currentIds, question.id))
-                    }
-                  >
-                    {question.topic ? `${question.topic}: ${question.prompt}` : question.prompt}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="field form-stack">
-              <div className="question-head">
-                <strong>Type additional poll questions</strong>
-              </div>
-              {pollScheduleTypedDrafts.length ? (
-                <div className="question-list">
-                  {pollScheduleTypedDrafts.map((draft, draftIndex) => (
-                    <article className="question-card nested-card form-stack" key={`typed-poll-draft-${draftIndex}`}>
-                      <div className="question-head">
-                        <strong>Typed question {draftIndex + 1}</strong>
-                        <button
-                          className="button-secondary small-button"
-                          type="button"
-                          onClick={() => handleRemoveTypedPollScheduleDraft(draftIndex)}
-                        >
-                          Remove
-                        </button>
-                      </div>
-                      <div className="field compact-field">
-                        <label htmlFor={`typed-poll-topic-${draftIndex}`}>Topic</label>
+              <label htmlFor="schedule-poll-questions">Select questions</label>
+              <details className="schedule-groups-dropdown" id="schedule-poll-questions">
+                <summary className="select-field schedule-groups-summary">
+                  {pollScheduleQuestionIds.length
+                    ? pollQuestions.filter((question) => pollScheduleQuestionIds.includes(question.id)).map((question) => question.prompt).join(", ")
+                    : "Select questions"}
+                </summary>
+                <div className="schedule-groups-dropdown-menu" role="group" aria-label="Select questions">
+                  {pollQuestions.length ? pollQuestions.map((question) => {
+                    const isChecked = pollScheduleQuestionIds.includes(question.id);
+                    const blockedReason = hasOpenPollReport(question) ? "reported" : question.isTagged ? "tagged" : null;
+                    return (
+                      <label className="schedule-groups-dropdown-option" key={question.id}>
                         <input
-                          id={`typed-poll-topic-${draftIndex}`}
-                          placeholder="Parent feedback"
-                          value={draft.topic}
-                          onChange={(event) =>
-                            handleUpdateTypedPollScheduleDraft(draftIndex, (currentDraft) => ({
-                              ...currentDraft,
-                              topic: event.target.value,
-                            }))
-                          }
+                          checked={isChecked}
+                          disabled={Boolean(blockedReason) && !isChecked}
+                          type="checkbox"
+                          value={question.id}
+                          onChange={() => setPollScheduleQuestionIds((currentIds) => toggleArrayValue(currentIds, question.id))}
                         />
-                      </div>
-                      <div className="field compact-field">
-                        <label htmlFor={`typed-poll-prompt-${draftIndex}`}>Question</label>
-                        <input
-                          id={`typed-poll-prompt-${draftIndex}`}
-                          placeholder="How satisfied are you with the event?"
-                          value={draft.prompt}
-                          onChange={(event) =>
-                            handleUpdateTypedPollScheduleDraft(draftIndex, (currentDraft) => ({
-                              ...currentDraft,
-                              prompt: event.target.value,
-                            }))
-                          }
-                        />
-                      </div>
-                      <div className="form-stack">
-                        {draft.options.map((option, optionIndex) => (
-                          <div className="field compact-field" key={`typed-poll-option-${draftIndex}-${optionIndex}`}>
-                            <label htmlFor={`typed-poll-option-${draftIndex}-${optionIndex}`}>Option {optionIndex + 1}</label>
-                            <div className="inline-actions">
-                              <input
-                                id={`typed-poll-option-${draftIndex}-${optionIndex}`}
-                                placeholder={`Option ${optionIndex + 1}`}
-                                value={option}
-                                onChange={(event) =>
-                                  handleUpdateTypedPollScheduleDraft(draftIndex, (currentDraft) => ({
-                                    ...currentDraft,
-                                    options: currentDraft.options.map((currentOption, currentIndex) =>
-                                      currentIndex === optionIndex ? event.target.value : currentOption,
-                                    ),
-                                  }))
-                                }
-                              />
-                              {draft.options.length > 2 ? (
-                                <button
-                                  className="button-secondary small-button"
-                                  type="button"
-                                  onClick={() =>
-                                    handleUpdateTypedPollScheduleDraft(draftIndex, (currentDraft) => ({
-                                      ...currentDraft,
-                                      options: currentDraft.options.filter((_, currentIndex) => currentIndex !== optionIndex),
-                                    }))
-                                  }
-                                >
-                                  Remove option
-                                </button>
-                              ) : null}
-                            </div>
-                          </div>
-                        ))}
-                        <div className="inline-actions">
-                          <button
-                            className="button-secondary small-button"
-                            type="button"
-                            onClick={() =>
-                              handleUpdateTypedPollScheduleDraft(draftIndex, (currentDraft) => ({
-                                ...currentDraft,
-                                options: [...currentDraft.options, ""],
-                              }))
-                            }
-                          >
-                            Add option
-                          </button>
-                        </div>
-                      </div>
-                    </article>
-                  ))}
+                        <span>{question.topic ? `${question.topic}: ${question.prompt}` : question.prompt}{blockedReason ? ` (${blockedReason})` : ""}</span>
+                      </label>
+                    );
+                  }) : <p className="muted-text">No poll questions yet.</p>}
                 </div>
-              ) : (
-                <p className="muted-text">Use Add question if you want to type new poll questions while scheduling.</p>
-              )}
+              </details>
             </div>
 
             <div className="field">
-              <label>Select Groups</label>
-              <div className="selection-grid">
-                {participantGroups.map((group) => (
-                  <button
-                    aria-pressed={pollScheduleGroupIds.includes(group.id)}
-                    className="business-choice-button poll-choice-card poll-select-card"
-                    key={`poll-group-${group.id}`}
-                    type="button"
-                    onClick={() =>
-                      setPollScheduleGroupIds((currentIds) => toggleArrayValue(currentIds, group.id))
-                    }
-                  >
-                    {group.name}
-                  </button>
-                ))}
-              </div>
+              <label htmlFor="schedule-poll-groups">Select your groups or classes</label>
+              <details className="schedule-groups-dropdown" id="schedule-poll-groups">
+                <summary className="select-field schedule-groups-summary">
+                  {pollScheduleGroupIds.length
+                    ? pollScheduleGroupIds.map((id) => participantGroups.find((group) => group.id === id)?.name ?? "Existing group").join(", ")
+                    : "Select groups"}
+                </summary>
+                <div className="schedule-groups-dropdown-menu" role="group" aria-label="Select your groups or classes">
+                  {participantGroups.length ? participantGroups.map((group) => (
+                    <label className="schedule-groups-dropdown-option" key={group.id}>
+                      <input
+                        checked={pollScheduleGroupIds.includes(group.id)}
+                        type="checkbox"
+                        value={group.id}
+                        onChange={() => setPollScheduleGroupIds((currentIds) => toggleArrayValue(currentIds, group.id))}
+                      />
+                      <span>{group.name} ({group.participantIds.length})</span>
+                    </label>
+                  )) : <p className="muted-text">No groups yet.</p>}
+                </div>
+              </details>
             </div>
 
             <div className="field">
@@ -11642,13 +9649,7 @@ export function AdminQuestionWorkspace({
                     type="button"
                     onClick={() => {
                       if (mode === "open" && !isSuperAdmin && !normalUserCategoryDefinitions[effectiveUserCategory].poll.shareOpenToAll) {
-                        openUpgradePanel({
-                          featureLabel: "Poll - Open to all",
-                          message: "Upgrade to Pro max",
-                          showProButton: false,
-                          showProMaxButton: true,
-                          targetCategory: "trapit-pro-max",
-                        });
+                        openUpgradePanel(proUpgradePrompt("Poll - Open to all"));
                         return;
                       }
 
@@ -11700,19 +9701,7 @@ export function AdminQuestionWorkspace({
               <button
                 className="button-secondary small-button workspace-primary-action"
                 type="button"
-                onClick={() => {
-                  const section = "question-bank";
-                  const lockedPrompt = currentActorRole === "user" && currentUserCategory
-                    ? getSectionUpgradePrompt(section, currentUserCategory)
-                    : null;
-
-                  if (lockedPrompt) {
-                    openUpgradePanel(lockedPrompt);
-                    return;
-                  }
-
-                  handleMenuSectionSelection(section);
-                }}
+                onClick={() => handleMenuSectionSelection("question-bank")}
               >
                 Question Pool
               </button>
@@ -11746,38 +9735,9 @@ export function AdminQuestionWorkspace({
               type="button"
               onClick={() => {
                 const section = resultsMode === "tests" ? "schedule" : "poll-schedule";
-                if (resultsMode === "tests" && !isSuperAdmin) {
-                  if (effectiveUserCategory === "trapit-normal") {
-                    openUpgradePanel({
-                      featureLabel: "Scheduled tests",
-                      message: "Upgrade to Pro or Pro max",
-                      showProButton: true,
-                      showProMaxButton: true,
-                      targetCategory: "trapit-pro",
-                    });
-                    return;
-                  }
-                  const now = new Date();
-                  const periodStartTime = categorySnapshot?.usagePeriod ? new Date(categorySnapshot.usagePeriod.startsAt).getTime() : null;
-                  const periodEndTime = categorySnapshot?.usagePeriod ? new Date(categorySnapshot.usagePeriod.endsAt).getTime() : null;
-                  const scheduledTestsThisMonth = scheduledTests.filter((test) => {
-                    const createdAt = new Date(test.createdAt);
-                    if (periodStartTime !== null && periodEndTime !== null) {
-                      return createdAt.getTime() >= periodStartTime && createdAt.getTime() < periodEndTime;
-                    }
-                    return createdAt.getFullYear() === now.getFullYear() && createdAt.getMonth() === now.getMonth();
-                  }).length;
-                  const maxTests = categorySnapshot?.scheduledTestLimit ?? normalUserCategoryDefinitions[effectiveUserCategory].test.maxScheduledTestsPerMonth;
-                  if (scheduledTestsThisMonth >= maxTests && effectiveUserCategory === "trapit-pro") {
-                    openUpgradePanel({
-                      featureLabel: "Scheduled tests",
-                      message: "Upgrade to Pro max",
-                      showProButton: false,
-                      showProMaxButton: true,
-                      targetCategory: "trapit-pro-max",
-                    });
-                    return;
-                  }
+                if (resultsMode === "tests" && isFreeTestLimitReached(1)) {
+                  openUpgradePanel(proUpgradePrompt("Scheduled tests"));
+                  return;
                 }
 
                 if (resultsMode === "tests") {
@@ -12127,27 +10087,25 @@ export function AdminQuestionWorkspace({
             )
           ) : !activeParticipantTest ? (
             <div className="form-stack">
-              <div className="leaderboard-table-wrap workspace-result-table-wrap poll-unified-table-wrap">
-                <table className="leaderboard-table poll-unified-table">
+              <div className="leaderboard-table-wrap workspace-result-table-wrap">
+                <table className="leaderboard-table assessment-log-table poll-log-table">
                   <thead>
                     <tr>
-                      <th>Poll Topic</th>
-                      <th>Response Mode</th>
-                      <th>Duration</th>
-                      <th>Start Date and Time</th>
-                      <th>Questions</th>
-                      <th>Groups</th>
-                      <th>Responses So Far</th>
-                      <th>Poll Scheduled By</th>
-                      <th>Status</th>
+                      <th>S No.</th>
+                      <th>Poll Topic / Group Name(s) / Response Mode</th>
+                      <th>Started / Ended / Creator</th>
+                      <th>Status / Responses So Far</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {unifiedPollSeriesRows.map((row) => {
+                    {unifiedPollSeriesRows.map((row, rowIndex) => {
                       const resolvedPoll = row.scheduledPoll ?? row.participantPoll;
                       if (!resolvedPoll) return null;
                       const pollPath = resolvedPoll.participantType === "registered" ? getRegisteredPollPath(resolvedPoll.id) : resolvedPoll.shareCode ? getPollAccessUrl(resolvedPoll.shareCode) : null;
-                      const completedResultCycle = [...row.cycles].reverse().find((cycle) => cycle.status === "completed");
+                      const completedResultCycle = [...row.cycles].reverse().find((cycle) => {
+                        const cyclePoll = cycle.scheduledPoll ?? cycle.participantPoll;
+                        return cycle.status === "completed" && !(cyclePoll?.manualStart && !cyclePoll.startedAt);
+                      });
                       const completedResultPoll = completedResultCycle?.scheduledPoll ?? completedResultCycle?.participantPoll ?? null;
                       const resultPollPath = completedResultPoll
                         ? completedResultPoll.participantType === "registered"
@@ -12161,37 +10119,56 @@ export function AdminQuestionWorkspace({
                       const isNotStarted = Boolean(controlPoll?.manualStart && !controlPoll.startedAt && controlPoll.status === "scheduled");
                       const canStopPoll = row.hasAdminScope && Boolean(controlPoll) && !isNotStarted
                         && (row.status === "live" || Boolean(resolvedPoll.seriesId && row.pendingCycleCount > 0));
+                      const neverStarted = Boolean(resolvedPoll.manualStart && !resolvedPoll.startedAt);
                       const cadenceLabel = POLL_CADENCE_OPTIONS.find((option) => option.value === resolvedPoll.recurrenceFrequency)?.label
                         ?? (resolvedPoll.recurrenceFrequency ? "Monthly" : null);
-                      const groupNames = resolvedPoll.participantGroupIds.map((groupId) => participantGroups.find((group) => group.id === groupId)?.name ?? groupId).join(", ");
-                      const isPollLocked = Boolean(row.participantPoll?.isLocked) && !row.hasAdminScope;
+                      const groupNames = resolvedPoll.participantGroupIds.map((groupId) => participantGroups.find((group) => group.id === groupId)?.name
+                        ?? row.participantPoll?.groupNames?.[resolvedPoll.participantGroupIds.indexOf(groupId)]
+                        ?? "Unknown group").join(", ");
+                      const creatorPhone = resolvedPoll.creatorIdentifier ? formatPhoneNumberForDisplay(resolvedPoll.creatorIdentifier, { showFullPhoneNumber: true }) : null;
+                      const hasReportedQuestion = row.hasAdminScope && pollQuestions.some((question) => resolvedPoll.questionIds.includes(question.id) && hasOpenPollReport(question));
                       return (
                         <tr key={`poll-series-${row.id}`}>
-                          <td>{row.title} {resolvedPoll.seriesId ? <span className="status-chip success">Recurring</span> : null}</td>
-                          <td>{resolvedPoll.responseMode === "groups-named" ? "Groups only - Named" : resolvedPoll.responseMode === "groups-anonymous" ? "Groups only - Anonymous" : resolvedPoll.responseMode === "open-registered-anonymous" ? "Open - Registration" : "Open - Guest"}</td>
-                          <td>{cadenceLabel ? <>{cadenceLabel}<br /><span className="muted-text">{row.pendingCycleCount} pending</span></> : "Up to 1 week"}</td>
-                          <td>{isNotStarted ? "Not started" : formatShortDateTime(row.overallStartsAt)}</td>
-                          <td>{resolvedPoll.questionIds.length}</td>
-                          <td>{groupNames || "-"}</td>
-                          <td>{resolvedPoll.totalResponses ?? 0}</td>
-                          <td>{resolvedPoll.creatorDisplayName ?? formatPhoneNumberForDisplay(resolvedPoll.creatorIdentifier ?? resolvedPoll.createdBy, { showFullPhoneNumber: isSuperAdmin })}</td>
+                          <td>{rowIndex + 1}</td>
                           <td>
-                            <div className="inline-actions">
-                              {isPollLocked ? <button className="button-secondary small-button" type="button" onClick={() => handleOpenLockedPayment(resolvedPoll.participantGroupIds, resolvedPoll.startsAt)}>🔒 Locked</button> : null}
-                              {!isPollLocked && row.status === "live" && pollPath ? <a className="status-chip success" href={pollPath} target="_blank" rel="noreferrer">Live</a> : null}
-                              {isNotStarted ? <span className="status-chip warning">Not started</span> : row.status === "scheduled" ? <span className="status-chip warning">Upcoming</span> : null}
-                              {row.hasAdminScope && isNotStarted && controlPoll ? <button className="button small-button" type="button" onClick={() => void handlePollLifecycleAction(controlPoll.id, "start-poll")}>Start</button> : null}
-                              {canStopPoll && controlPoll ? <button className="button-secondary small-button" type="button" onClick={() => void handlePollLifecycleAction(controlPoll.id, "stop-poll")}>Stop</button> : null}
+                            <strong>{row.title}</strong>
+                            {resolvedPoll.seriesId ? <span className="assessment-log-detail">{cadenceLabel} · {row.pendingCycleCount} pending</span> : null}
+                            <span className="assessment-log-detail">{groupNames || "-"}</span>
+                            <span className="assessment-log-detail muted-text">{resolvedPoll.responseMode === "groups-named" ? "Groups only - Named" : resolvedPoll.responseMode === "groups-anonymous" ? "Groups only - Anonymous" : resolvedPoll.responseMode === "open-registered-anonymous" ? "Open - Registration" : "Open - Guest"}</span>
+                            {hasReportedQuestion ? <button className="button-secondary small-button assessment-log-detail" type="button" onClick={() => setOpenSection("poll-questions")}>Reported question</button> : null}
+                            {row.hasAdminScope && editablePoll && isNotStarted ? <button className="button-secondary small-button assessment-log-detail" type="button" onClick={() => handleStartEditingPoll(editablePoll)}>Edit</button> : null}
+                          </td>
+                          <td>
+                            <span className="assessment-log-detail">
+                              Started: {row.hasAdminScope && isNotStarted && controlPoll
+                                ? <button className="button small-button" type="button" onClick={() => void handlePollLifecycleAction(controlPoll.id, "start-poll")}>Start</button>
+                                : resolvedPoll.status === "scheduled" || neverStarted ? "-" : formatShortDateTime(resolvedPoll.startedAt ?? resolvedPoll.startsAt)}
+                            </span>
+                            <span className="assessment-log-detail">
+                              Ended: {row.status === "completed"
+                                ? formatShortDateTime(resolvedPoll.stoppedAt ?? resolvedPoll.endsAt)
+                                : canStopPoll && controlPoll
+                                  ? <button className="button-secondary small-button" type="button" onClick={() => void handlePollLifecycleAction(controlPoll.id, "stop-poll")}>Stop</button>
+                                  : "-"}
+                            </span>
+                            <span className="assessment-log-detail">{resolvedPoll.creatorDisplayName ?? "Creator"}</span>
+                            {creatorPhone ? <span className="assessment-log-detail muted-text">{creatorPhone}</span> : null}
+                          </td>
+                          <td>
+                            <div className="test-status-actions">
+                              {row.status === "live" && pollPath ? <a className="status-chip success" href={pollPath} target="_blank" rel="noreferrer">Live</a> : null}
+                              {row.status === "scheduled" ? <span className="status-chip warning">Yet To Start</span> : null}
                               {resultPollPath ? <a className="button-secondary small-button" href={resultPollPath} target="_blank" rel="noreferrer">Results</a> : null}
-                              {row.hasAdminScope && editablePoll && isNotStarted ? <button className="button-secondary small-button" type="button" onClick={() => handleStartEditingPoll(editablePoll)}>Edit</button> : null}
+                              {row.status === "completed" && !resultPollPath ? <span className="status-chip">Not started</span> : null}
                             </div>
-                            <br /><span className="muted-text">{isNotStarted ? "Closes" : "Ends"} {formatShortDateTime(resolvedPoll.endsAt)}</span>
+                            <span className="assessment-log-detail">{resolvedPoll.totalResponses ?? 0} responses</span>
                           </td>
                         </tr>
                       );
                     })}
                   </tbody>
                 </table>
+                {unifiedPollSeriesRows.length ? null : <p className="muted-text">No polls match this view yet.</p>}
               </div>
               {pollFeedback ? <p className="muted-text">{pollFeedback}</p> : null}
 

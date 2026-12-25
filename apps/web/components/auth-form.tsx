@@ -18,6 +18,9 @@ import {
   isPublicWebAuthConfigured,
 } from "../lib/public-auth-config";
 import { getSafeAuthReturnPath } from "../lib/auth-return-path";
+import { OTP_COOLDOWN_SECONDS } from "../lib/otp-cooldown";
+import { announceSessionUser } from "../lib/session-sync";
+import { useCountdown } from "../lib/use-countdown";
 import { markNotificationPromptOpportunity } from "./browser-push-prompt";
 
 type AuthFormProps = {
@@ -39,9 +42,9 @@ const TERMS_OF_SERVICE = [
   "2.1 Pricing and Fees: Certain features, tests, services, or subscriptions on TRAPit.in may require payment of fees. All prices and charges are displayed in Indian Rupees (INR) and are inclusive of applicable taxes unless stated otherwise.",
   "2.2 Subscription Terms: If you purchase a recurring subscription plan on TRAPit.in: Your subscription will automatically renew at the end of each billing cycle (e.g., monthly or annually) unless cancelled prior to the renewal date. You authorize us (via our third-party payment gateway) to automatically charge the applicable subscription fee to your saved payment method on each renewal date. You may manage or cancel your subscription at any time through your account settings. Cancellation will take effect at the end of the current active billing period.",
   "2.3 Payment Gateway Services: All online payments, credit/debit card transactions, UPI, net banking, and automated subscription mandates are processed securely through third-party payment gateways. By initiating a transaction, you agree to comply with the terms and privacy policies of the payment gateway provider. TRAPit.in does not store complete sensitive financial details like credit/debit card numbers or CVVs on its servers.",
-  "2.4 Service Fulfillment & Delivery Policy: TRAPit.in is a digital SaaS platform. Upon successful payment verification for subscription upgrades (Pro / Pro Max), access to premium features is granted instantly or within 24 hours. For appointment bookings, digital confirmation is issued immediately upon transaction approval. No physical goods are shipped.",
+  "2.4 Service Fulfillment & Delivery Policy: TRAPit.in is a digital SaaS platform. Upon successful payment verification for subscription upgrades (Pro), access to premium features is granted instantly or within 24 hours. For appointment bookings, digital confirmation is issued immediately upon transaction approval. No physical goods are shipped.",
   "2.5 Refund, Cancellation & Delivery Policy:",
-  "Digital Services / Subscriptions: Due to the digital nature of the services provided by TRAPit.in (such as online tests, polls, and workspace access), all purchases and subscription fees paid for Pro / Pro Max tiers remain strictly non-refundable once accessed, except where required by law or explicitly stated for a specific service.",
+  "Digital Services / Subscriptions: Due to the digital nature of the services provided by TRAPit.in (such as online tests, polls, and workspace access), all purchases and subscription fees paid for Pro tiers remain strictly non-refundable once accessed, except where required by law or explicitly stated for a specific service.",
   "Cancellation: You can cancel your subscription or paid services through your user dashboard. Once cancelled, you will retain access until the end of your paid billing cycle. No pro-rata refunds are provided for partial use periods.",
   "Disputes & Failed Transactions: Refunds are strictly limited to technical errors, duplicate charges, or failed transactions. If a technical error or double-charge occurs during payment, users must report it within 3 business days. Verified transaction failures or erroneous deductions will be refunded back to the original source account via third-party payment gateway within 10 business days. For support, please refer to the contact details mentioned in the platform's three-dot menu.",
   "3. Peer-to-Peer (P2P) Transactions & User-to-User Payments",
@@ -118,7 +121,7 @@ export function AuthForm({ mode }: AuthFormProps) {
   const redirectPath = getSafeAuthReturnPath(searchParams.get("redirect"));
   const redirectQuery = redirectPath ? `?redirect=${encodeURIComponent(redirectPath)}` : "";
   const initialSignUpHint = searchParams.get("signup") === "retry"
-    ? "If your earlier SMS code expired or got lost, enter your phone number below, resend the OTP, and confirm the account."
+    ? "If your earlier code expired or got lost, fill in your details and tap Generate OTP to get a new one."
     : null;
   const [confirmationCode, setConfirmationCode] = useState("");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -140,6 +143,7 @@ export function AuthForm({ mode }: AuthFormProps) {
     warning?: string;
   } | null>(null);
   const authConfigured = isPublicWebAuthConfigured();
+  const { secondsLeft: otpWaitSeconds, start: startOtpWait } = useCountdown();
   const infoMessage =
     mode !== "sign-in"
       ? null
@@ -164,6 +168,7 @@ export function AuthForm({ mode }: AuthFormProps) {
     }
 
     setPhoneNumber(sanitizedPhoneNumber);
+    startOtpWait(0);
     setPassword("");
     setConfirmPassword("");
     setIsPasswordVisible(false);
@@ -180,6 +185,7 @@ export function AuthForm({ mode }: AuthFormProps) {
     }
 
     setSelectedCountryCode(nextCountryCode);
+    startOtpWait(0);
     setPassword("");
     setConfirmPassword("");
     setIsPasswordVisible(false);
@@ -260,12 +266,19 @@ export function AuthForm({ mode }: AuthFormProps) {
           deliveryDestination?: string | null;
           error?: string;
           requiresConfirmation?: boolean;
+          retryAfterSeconds?: number;
           shouldSignIn?: boolean;
           warning?: string;
         }>(response, "Sign-up failed.");
 
         if (!response.ok) {
           const nextError = payload.error ?? "Sign-up failed.";
+
+          if (payload.retryAfterSeconds) {
+            // An OTP went out moments ago; go to the confirm step and wait out the timer.
+            setSignUpState({ destination: null, requiresConfirmation: true });
+            startOtpWait(payload.retryAfterSeconds);
+          }
 
           if (nextError === EXISTING_ACCOUNT_ERROR) {
             openConfirmAccount({
@@ -281,6 +294,10 @@ export function AuthForm({ mode }: AuthFormProps) {
           requiresConfirmation: payload.requiresConfirmation ?? true,
           warning: payload.warning,
         });
+
+        if (payload.requiresConfirmation ?? true) {
+          startOtpWait(OTP_COOLDOWN_SECONDS);
+        }
 
         if (payload.shouldSignIn) {
           router.push(`/sign-in?existing=1${redirectPath ? `&redirect=${encodeURIComponent(redirectPath)}` : ""}`);
@@ -307,6 +324,7 @@ export function AuthForm({ mode }: AuthFormProps) {
         error?: string;
         redirectTo?: string;
         requiresTermsConsent?: boolean;
+        session?: { sub?: string | null };
         switchedAccount?: boolean;
       }>(response, "Sign-in failed.");
 
@@ -324,6 +342,7 @@ export function AuthForm({ mode }: AuthFormProps) {
         await clearPreviousAccountBrowserData();
       }
 
+      announceSessionUser(payload.session?.sub ?? null);
       router.push(redirectPath || payload.redirectTo);
   markNotificationPromptOpportunity();
       router.refresh();
@@ -363,12 +382,15 @@ export function AuthForm({ mode }: AuthFormProps) {
       const payload = await readAuthResponse<{
         deliveryDestination?: string | null;
         error?: string;
+        retryAfterSeconds?: number;
       }>(response, "Unable to resend the confirmation code.");
 
       if (!response.ok) {
+        if (payload.retryAfterSeconds) startOtpWait(payload.retryAfterSeconds);
         throw new Error(payload.error ?? "Unable to resend the confirmation code.");
       }
 
+      startOtpWait(OTP_COOLDOWN_SECONDS);
       setSignUpState((currentState) => ({
         destination: payload.deliveryDestination ?? currentState?.destination ?? null,
         requiresConfirmation: true,
@@ -578,17 +600,6 @@ export function AuthForm({ mode }: AuthFormProps) {
         </button>
       ) : null}
 
-      {mode === "sign-up" && signUpState?.requiresConfirmation ? (
-        <button
-          className="button-secondary"
-          disabled={isPending || !authConfigured}
-          type="button"
-          onClick={() => void handleResendConfirmationCode()}
-        >
-          Resend OTP
-        </button>
-      ) : null}
-
       {signUpState?.warning ? (
         <p className="muted-text">{signUpState.warning}</p>
       ) : null}
@@ -599,17 +610,27 @@ export function AuthForm({ mode }: AuthFormProps) {
 
       {errorMessage ? <p className="muted-text">{errorMessage}</p> : null}
 
-      {!(mode === "sign-up" && signUpState?.requiresConfirmation) ? (
-        <button className="button" disabled={isPending || !authConfigured} type="submit">
+      {mode === "sign-up" && signUpState?.requiresConfirmation ? (
+        <button
+          className="button-secondary"
+          disabled={isPending || !authConfigured || otpWaitSeconds > 0}
+          key="resend-otp"
+          type="button"
+          onClick={() => void handleResendConfirmationCode()}
+        >
+          {otpWaitSeconds > 0 ? `Resend OTP in ${otpWaitSeconds}s` : "Resend OTP"}
+        </button>
+      ) : (
+        <button className="button" disabled={isPending || !authConfigured} key="submit" type="submit">
           {isPending
             ? "Working..."
             : !authConfigured
               ? "Auth setup pending"
             : mode === "sign-up"
-              ? "Create user account"
+              ? "Generate OTP"
               : "Sign in"}
         </button>
-      ) : null}
+      )}
 
       {mode === "sign-in" ? (
         <nav aria-label="Sign-in help" className="auth-footer-links">

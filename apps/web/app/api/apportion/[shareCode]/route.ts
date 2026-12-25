@@ -7,7 +7,7 @@ import { listRegisteredDirectoryUsers } from "../../../../lib/cognito";
 import { createApportionAppointment, createApportionInvitation, listApportionAppointmentsForOwner, listApportionAppointmentsForRequester, listApportionSlotCounts } from "../../../../lib/apportion-store";
 import { publishWorkspaceEvent } from "../../../../lib/realtime-events";
 import { getWebSession } from "../../../../lib/session";
-import { getWorkspaceBrandingByAppointmentShareCode, listParticipants } from "../../../../lib/testing-store";
+import { getWorkspaceBranding, getWorkspaceBrandingByAppointmentShareCode, listParticipants } from "../../../../lib/testing-store";
 import { resolveAppointmentLocationSchedule } from "../../../../lib/appointment-locations";
 import { assertApportionHoursWithinMaster, getApportionBusinessContext, getApportionBusinessContexts, listApportionDirectLinkServices } from "../../../../lib/apportion-directory";
 import { getBookingImageResponse, getBookingImageUrls, getBrandingImages } from "../../../../lib/apportion-images";
@@ -459,7 +459,8 @@ export async function GET(
   const [contexts, providerUsers] = await Promise.all([
     getApportionBusinessContexts(directServices.map((option) => option.ownerIdentifier)
       .filter((owner) => !matchApportionIdentity(owner, business.ownerIdentifier))),
-    isWebAuthConfigured() ? listRegisteredDirectoryUsers() : listParticipants(),
+    // Names only; fall back to saved participants if the directory cannot be read.
+    isWebAuthConfigured() ? listRegisteredDirectoryUsers().catch(() => listParticipants()) : listParticipants(),
   ]);
   contexts.set(business.ownerIdentifier, business.ownerContext);
   const appointmentReads = new Map<string, ReturnType<typeof listApportionAppointmentsForOwner>>();
@@ -624,10 +625,15 @@ export async function GET(
         }))
     : undefined;
 
+  // The panel stays with owners, Admins and staff; anyone without a business can open it to create one.
+  const viewerBranding = viewerIdentifier ? await getWorkspaceBranding(viewerIdentifier) : null;
+  const hasOwnBusiness = Boolean(viewerBranding?.instituteName && viewerBranding.appointmentLocations?.length);
+
   return NextResponse.json({
     viewerIdentifier,
     canInvite,
     canManageHolds,
+    canOpenBusinessPanel: isOwnBusinessViewer || !hasOwnBusiness,
     ...(isOwnBusinessViewer ? { isOwnBusinessViewer: true, businessCreatedAt, ownerServiceAppointments } : {}),
     addressOptions,
     services: directServices,

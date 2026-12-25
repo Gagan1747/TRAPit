@@ -185,6 +185,7 @@ export async function listWhatsAppInboxThreads() {
   return Object.values(state.threads)
     .map((thread) => ({
       displayName: thread.displayName,
+      firstInboundAt: thread.messages.find((message) => message.direction === "in")?.at ?? thread.lastInboundAt,
       lastInboundAt: thread.lastInboundAt,
       lastMessageAt: thread.lastMessageAt,
       lastMessagePreview: thread.messages[thread.messages.length - 1]?.body.slice(0, 120) ?? "",

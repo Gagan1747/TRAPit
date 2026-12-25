@@ -591,7 +591,7 @@ export async function prepareApportionBrandingMutation(state: TestingWorkspaceSt
     branding.recurringBookingsEnabled = existing.recurringBookingsEnabled;
   }
   const category = await resolveOwnerCategory(state, key, verifiedActor);
-  if (!getApportionServiceLimit(category)) throw new ApportionDirectoryError("Pro or Pro Max is required to create or edit a business.", 403);
+  if (!getApportionServiceLimit(category)) throw new ApportionDirectoryError("Upgrade to Pro to create or edit a business.", 403);
   const locations = branding.appointmentLocations;
   if (new Set(locations.map((location) => location.id.toLowerCase())).size !== locations.length || locations.some((location) => !location.id.trim() || !location.address.trim() || !location.name.trim())) throw new ApportionDirectoryError("Each address needs a unique ID, name, and address.");
   locations.forEach((location) => weeklyIntervals(location, true));
@@ -751,7 +751,7 @@ export async function updateApportionPanel(actor: WorkspaceActor, input: Apporti
       } else if (input.operation === "set-service") {
         if (!isOwner && !isAdmin) throw new ApportionDirectoryError("Business owner or appointed Admin access is required.", 403);
         const category = await resolveOwnerCategory(state, owner, actor);
-        if (!getApportionServiceLimit(category)) throw new ApportionDirectoryError("Pro or Pro Max is required to manage services.", 403);
+        if (!getApportionServiceLimit(category)) throw new ApportionDirectoryError("Upgrade to Pro to manage services.", 403);
         const incoming = input.service;
         if (!incoming || typeof incoming.id !== "string" || !/^[a-zA-Z0-9_-]{1,80}$/.test(incoming.id) || typeof incoming.name !== "string" || !incoming.name.trim() || typeof incoming.active !== "boolean" || !Array.isArray(incoming.locationIds) || incoming.locationIds.some((location) => typeof location !== "string")) throw new ApportionDirectoryError("A valid service ID, name, status, and addresses are required.");
         const previous = business.services.find((service) => service.id === incoming.id);

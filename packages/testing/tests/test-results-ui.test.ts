@@ -42,18 +42,19 @@ describe("completed results presentation", () => {
     expect(formatGroupTimestamp("2026-10-23T06:00:00.000Z")).toBe("23/10/2026; 11:30");
   });
 
-  it("enforces the updated pricing matrix, Contact Us details, Super Admin Manage Upgrades table, and 3-section Groups Management UI", () => {
+  it("shows Free and Pro pricing without group payments, plus Contact Us, Manage Upgrades and Groups Management UI", () => {
     const source = readFileSync(new URL("../../../apps/web/components/admin-question-workspace.tsx", import.meta.url), "utf8");
-    expect(source).toContain("(INR 250/month)");
     expect(source).toContain("(INR 500/month)");
+    expect(source).not.toContain("(INR 250/month)");
     expect(source).not.toContain("Charges: INR 250/month.");
-    expect(source).toContain("Pay Account Settings");
-    expect(source).toContain("group-payment-strip");
+    expect(source).not.toContain("Pay Account Settings");
+    expect(source).not.toContain("group-payment-strip");
+    expect(source).not.toContain("Pro Max");
     expect(source).toContain("hasMarkedGroupAdmins");
     expect(source).toContain("Location link");
-    expect(source).toContain("Test: Schedule test / month");
+    expect(source).toContain("Test: Schedule tests / month (incl. Rapid)");
     expect(source).toContain("Apportion: Business Panel (services per address)");
-    expect(source).toContain("Poll: Schedule Polls (open to all polls)");
+    expect(source).toContain("Poll: Open to all polls");
     expect(source).toContain("Sector 89A, Gurugram, Haryana (122505), INDIA");
     expect(source).toContain("trapitdotin@gmail.com");
     expect(source).toContain("+91-8800797123");
@@ -79,8 +80,7 @@ describe("completed results presentation", () => {
     expect(source).not.toContain("This pool is not shared with anyone yet.");
     expect(source).not.toContain("Enter the complete phone number to reveal a user before sharing this pool.");
     expect(source).not.toContain("Enter the full phone number to search.");
-    expect(source).toContain('{hasPendingProRequest ? "+ Upgrade (Pro)" : "Upgrade (Pro)"}');
-    expect(source).toContain('{hasPendingProMaxRequest ? "+ Upgrade (Pro max)" : "Upgrade (Pro max)"}');
+    expect(source).toContain('{hasPendingUpgradeRequest ? "+ Upgrade (Pro)" : "Upgrade (Pro)"}');
     expect(source).toContain('{isMemberAdmin ? "Admin" : "Make Admin"}');
     expect(source).toContain("group-attendance-strip");
   });

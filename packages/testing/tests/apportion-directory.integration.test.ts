@@ -233,6 +233,16 @@ describe("persistent Apportion directory", () => {
     }
   });
 
+  it("finds a bookable business even when its saved profile fails strict validation", async () => {
+    await store.withSerializedTestingMutation((state) => {
+      state.workspaceBrandingByActor[OWNER].slotDurationMinutes = null;
+      delete state.apportionDirectory!.providerSettings[OWNER];
+    });
+    for (const query of ["clinic", OWNER]) {
+      expect(await store.listWorkspaceAppointmentBusinesses(query)).toHaveLength(1);
+    }
+  });
+
   it("persists deduplicated leave without creating cancellation intents", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
@@ -347,7 +357,7 @@ describe("persistent Apportion directory", () => {
     expect(leaveFixtures.apply).not.toHaveBeenCalled();
   });
 
-  it("opens a verified user's own panel without AWS directory credentials and does not grant an unassigned plan", async () => {
+  it("opens a verified user's own panel without AWS directory credentials, including on the Free plan", async () => {
     await seed({});
     fixtures.directoryError = new Error("Could not load credentials from any providers");
     fixtures.assignments = [{ ...assignment(OWNER), userIdentifier: null, userSub: OWNER }];
@@ -355,16 +365,16 @@ describe("persistent Apportion directory", () => {
     await directory.updateApportionPanel(actor(OWNER), { operation: "business-branding", branding: branding() });
     await directory.updateApportionPanel(actor(OWNER), { operation: "set-service", service: service("unassigned") });
     expect((await directory.getApportionPanel(actor(OWNER))).businesses[0].business.services).toHaveLength(2);
-    expect(await directory.getApportionPanel(actor(STAFF))).toMatchObject({ canCreateBusiness: false });
+    expect(await directory.getApportionPanel(actor(STAFF))).toMatchObject({ canCreateBusiness: true });
     fixtures.assignments = [];
-    expect(await directory.getApportionPanel(actor(OWNER))).toMatchObject({ canCreateBusiness: false });
+    expect(await directory.getApportionPanel(actor(OWNER))).toMatchObject({ canCreateBusiness: true });
   });
 
-  it("resolves creation capability for paid participants without a business or a paid actor category", async () => {
+  it("resolves creation capability for users without a business or a paid actor category", async () => {
     await seed({});
     fixtures.assignments = [{ ...assignment(OWNER), userIdentifier: null, userSub: OWNER }];
     expect(await directory.getApportionPanel({ ...actor("9111111111"), sub: OWNER })).toMatchObject({ canCreateBusiness: true, businesses: [] });
-    expect(await directory.getApportionPanel(actor(STAFF))).toMatchObject({ canCreateBusiness: false, businesses: [] });
+    expect(await directory.getApportionPanel(actor(STAFF))).toMatchObject({ canCreateBusiness: true, businesses: [] });
   });
 
   it("preserves unlink intent metadata through reads and replays its original day after midnight", async () => {
@@ -534,16 +544,17 @@ describe("persistent Apportion directory", () => {
   });
 
   it("enforces ACTIVE quotas, includes Consultation, excludes disabled rows and delegate, and pauses on downgrade", async () => {
+    fixtures.assignments = [];
     await directory.updateApportionPanel(actor(OWNER), { operation: "set-delegate", delegateIdentifier: ADMIN });
-    for (const id of ["one", "two", "three"]) await directory.updateApportionPanel(actor(ADMIN), { operation: "set-service", ownerIdentifier: OWNER, service: service(id) });
+    await directory.updateApportionPanel(actor(ADMIN), { operation: "set-service", ownerIdentifier: OWNER, service: service("one") });
     await directory.updateApportionPanel(actor(ADMIN), { operation: "set-service", ownerIdentifier: OWNER, service: service("disabled", null, false, []) });
-    await expect(directory.updateApportionPanel(actor(ADMIN), { operation: "set-service", ownerIdentifier: OWNER, service: service("fifth") })).rejects.toThrow("Upgrade");
+    await expect(directory.updateApportionPanel(actor(ADMIN), { operation: "set-service", ownerIdentifier: OWNER, service: service("third") })).rejects.toThrow("Upgrade");
     fixtures.assignments = [assignment(OWNER, "trapit-pro-max")];
-    for (let index = 5; index <= 10; index += 1) await directory.updateApportionPanel(actor(ADMIN), { operation: "set-service", ownerIdentifier: OWNER, service: service(`service-${index}`) });
+    for (let index = 3; index <= 10; index += 1) await directory.updateApportionPanel(actor(ADMIN), { operation: "set-service", ownerIdentifier: OWNER, service: service(`service-${index}`) });
     await expect(directory.updateApportionPanel(actor(ADMIN), { operation: "set-service", ownerIdentifier: OWNER, service: service("eleventh") })).rejects.toThrow("Upgrade");
-    fixtures.assignments = [assignment(OWNER)];
+    fixtures.assignments = [];
     const panel = await directory.getApportionPanel(actor(OWNER));
-    expect(panel.businesses[0].bookableServiceIds).toEqual(["consultation", "one", "two", "three"]);
+    expect(panel.businesses[0].bookableServiceIds).toEqual(["consultation", "one"]);
     expect(panel.businesses[0].business.services.filter((entry) => entry.active)).toHaveLength(10);
   });
 
@@ -740,13 +751,14 @@ describe("persistent Apportion directory", () => {
     expect((await persisted()).apportionDirectory!.businesses[OWNER].active).toBe(false);
   });
 
-  it("fails closed for unknown and Free owners without deleting migrated history", async () => {
+  it("fails closed for unknown owners and limits Free owners without deleting migrated history", async () => {
     fixtures.assignments = [];
     fixtures.users = [];
     expect((await directory.getApportionBusinessContext(OWNER))?.ownerCategory).toBe("unknown");
-    await expect(directory.updateApportionPanel(actor(OWNER), { operation: "set-service", service: service("new") })).rejects.toMatchObject({ status: 403 });
     await expect(store.updateWorkspaceBranding(branding(), OWNER)).rejects.toMatchObject({ status: 403 });
-    expect((await directory.getApportionBusinessContext(OWNER))?.business.services).toHaveLength(1);
+    await directory.updateApportionPanel(actor(OWNER), { operation: "set-service", service: service("new") });
+    await expect(directory.updateApportionPanel(actor(OWNER), { operation: "set-service", service: service("extra") })).rejects.toThrow("Upgrade");
+    expect((await directory.getApportionBusinessContext(OWNER))?.business.services).toHaveLength(2);
   });
 
   it("serializes concurrent branding, assignment and settings mutations without deadlocks or lost updates", async () => {

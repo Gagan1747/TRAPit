@@ -9,9 +9,7 @@ import { FloatingWindowCloseButton } from "./floating-window-close-button";
 type SearchResult = {
   durationMinutes: number;
   groupName: string;
-  isPaidGroup: boolean;
-  monthlyPaymentAmountInr: number | null;
-  shareCode: string;
+  groupShareCode: string;
   startsAt: string;
   testId: string;
   title: string;
@@ -19,7 +17,7 @@ type SearchResult = {
 
 type SearchTestModalProps = {
   onClose: () => void;
-  onSelect: (shareCode: string) => void;
+  onSelect: (groupShareCode: string) => void;
 };
 
 export function SearchTestModal({ onClose, onSelect }: SearchTestModalProps) {
@@ -105,18 +103,13 @@ export function SearchTestModal({ onClose, onSelect }: SearchTestModalProps) {
             {results.map((result) => (
               <button
                 className="question-card search-test-result"
-                key={result.testId}
+                key={`${result.testId}-${result.groupShareCode}`}
                 type="button"
-                onClick={() => onSelect(result.shareCode)}
+                onClick={() => onSelect(result.groupShareCode)}
               >
                 <strong>{result.title}</strong>
                 <span className="muted-text">{result.groupName}</span>
                 <span className="muted-text">{formatShortDateTime(result.startsAt)} · {result.durationMinutes} min</span>
-                {result.isPaidGroup && result.monthlyPaymentAmountInr ? (
-                  <span className="status-chip warning">Paid group · ₹{result.monthlyPaymentAmountInr}/month</span>
-                ) : (
-                  <span className="status-chip success">Free group</span>
-                )}
               </button>
             ))}
           </div>

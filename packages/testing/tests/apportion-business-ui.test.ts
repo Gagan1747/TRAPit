@@ -24,9 +24,9 @@ const business = (role: Business["role"], delegated: boolean): Business => ({
 describe("business panel permission surfaces", () => {
   it("uses the owner booking URL with business name slug for delegated business hyperlinks and actions", () => {
     const html = renderToStaticMarkup(createElement(BusinessBookingLink, { business: business("admin", true), actions: true }));
-    expect(html.match(/href="\/apportion\/clinic-OWNER-CODE"/g)).toHaveLength(2);
+    expect(html.match(/href="\/apportion\/clinic-OWNER-CODE"/g)).toHaveLength(1);
     expect(html).toContain('aria-label="Copy booking link"');
-    expect(html).toContain('aria-label="Open booking page"');
+    expect(html).not.toContain('aria-label="Open booking page"');
     expect(html).toContain('aria-label="QR code unavailable"');
   });
   it("keeps delegated owner service and delegation without business-wide staff controls", () => {

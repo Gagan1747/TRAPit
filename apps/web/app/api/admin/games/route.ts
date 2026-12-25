@@ -1,7 +1,9 @@
 import { NextResponse } from "next/server";
 
 import { publishWorkspaceEvent } from "../../../../lib/realtime-events";
-import { createScheduledGame, listGamesForParticipant } from "../../../../lib/testing-store";
+import { countAssessmentsCreatedInPeriod, createScheduledGame, listGamesForParticipant } from "../../../../lib/testing-store";
+import { assertCanScheduleTest } from "../../../../lib/user-category-limits";
+import { getUsagePeriod } from "../../../../lib/user-category-store";
 import { getWorkspaceActor } from "../../../../lib/workspace-actor";
 
 export async function GET() {
@@ -35,6 +37,20 @@ export async function POST(request: Request) {
 
     if ((!body.participantGroupId && !body.participantGroupIds?.length) || !body.poolId) {
       return NextResponse.json({ error: "Question pool and group are required." }, { status: 400 });
+    }
+
+    // Rapid tests share the Free plan's monthly Test allowance.
+    if (actor.role === "user" && actor.userCategory === "trapit-normal") {
+      const period = await getUsagePeriod({ identifier: actor.identifier, sub: actor.sub });
+      const usedCount = await countAssessmentsCreatedInPeriod({
+        createdBy: actor.sub,
+        creatorIdentifier: actor.identifier,
+        endsAt: period.endsAt,
+        includeGames: true,
+        startsAt: period.startsAt,
+      });
+
+      assertCanScheduleTest(actor.userCategory, usedCount, period.startsAt);
     }
 
     const game = await createScheduledGame({

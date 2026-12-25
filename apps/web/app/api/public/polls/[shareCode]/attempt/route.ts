@@ -45,7 +45,7 @@ export async function POST(
 ) {
   const actor = await getRegisteredActor();
   const body = (await request.json()) as {
-    answers?: Record<string, number | undefined>;
+    answers?: Record<string, number | number[] | undefined>;
     completedAt?: string;
     guestId?: string;
     participantName?: string;

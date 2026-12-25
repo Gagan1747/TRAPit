@@ -32,7 +32,7 @@ describe("invitation acceptance API", () => {
   });
   it("lists the authenticated actor's invitations only", async () => {
     const response = await route.GET(request());
-    expect(await response.json()).toEqual({ invitations: [{ id: "invite-1", status: "pending" }] });
+    expect(await response.json()).toEqual({ invitations: [{ id: "invite-1", status: "pending" }], viewerIdentifier: fixtures.actor!.identifier });
     expect(fixtures.list).toHaveBeenCalledWith(fixtures.actor!.identifier);
   });
   it.each(["accept", "decline", "cancel"])("responds to %s using authenticated identity and publishes apportion", async (action) => {

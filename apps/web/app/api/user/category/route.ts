@@ -6,7 +6,6 @@ import { getWorkspaceActor } from "../../../../lib/workspace-actor";
 import { assignPaidUserCategoryFromRazorpay, createUserCategoryUpgradeRequest, getUserCategorySnapshot } from "../../../../lib/user-category-store";
 
 const RAZORPAY_AMOUNT_PAISE_BY_CATEGORY: Record<Exclude<NormalUserCategory, "trapit-normal">, number> = {
-  "trapit-pro": 250 * 100,
   "trapit-pro-max": 500 * 100,
 };
 
@@ -55,7 +54,7 @@ export async function POST(request: Request) {
   if (body.action === "create-razorpay-order") {
     const requestedCategory = resolveNormalUserCategory(body.requestedCategory);
     if (requestedCategory === "trapit-normal") {
-      return NextResponse.json({ error: "Select Pro or Pro Max to upgrade." }, { status: 400 });
+      return NextResponse.json({ error: "Select Pro to upgrade." }, { status: 400 });
     }
     const currentIndex = orderedNormalUserCategories.indexOf(actor.userCategory);
     const targetIndex = orderedNormalUserCategories.indexOf(requestedCategory);

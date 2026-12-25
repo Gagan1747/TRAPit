@@ -33,7 +33,16 @@ for EXTRA_NAME in apportion-appointments.json notification-state.json payout-acc
   fi
 done
 
+# Poll pictures are named by content hash, so copying only adds new files.
+if [ -d "${DATA_DIR}/poll-images" ]; then
+  mkdir -p "${BACKUP_DIR}/poll-images"
+  cp -r "${DATA_DIR}/poll-images/." "${BACKUP_DIR}/poll-images/"
+fi
+
 if [ -n "${TRAPIT_BACKUP_S3_URI:-}" ]; then
   aws s3 cp "${BACKUP_FILE}" "${TRAPIT_BACKUP_S3_URI%/}/$(basename "${BACKUP_FILE}")"
+  if [ -d "${DATA_DIR}/poll-images" ]; then
+    aws s3 sync "${DATA_DIR}/poll-images" "${TRAPIT_BACKUP_S3_URI%/}/poll-images"
+  fi
   echo "Uploaded backup to ${TRAPIT_BACKUP_S3_URI%/}/$(basename "${BACKUP_FILE}")."
 fi

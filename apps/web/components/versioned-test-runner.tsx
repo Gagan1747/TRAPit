@@ -12,7 +12,9 @@ import {
 import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { buildDashboardTabPath } from "../lib/link-destination";
 import { readJsonResponse } from "../lib/read-json-response";
+import { useSwipeNavigation } from "../lib/use-swipe-navigation";
 
 type Question = {
   allowsMultiple?: boolean;
@@ -198,7 +200,7 @@ export function VersionedTestRunner({ testId, identifier, authConfigured, initia
       });
       if (path === "attempt") {
         await readJsonResponse(response);
-        receive(await readJsonResponse<SessionPayload>(await fetch(`${base}/session${query}`, { cache: "no-store" })));
+        window.location.assign(buildDashboardTabPath("test"));
       } else receive(await readJsonResponse<SessionPayload>(response));
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : "Unable to update this test.");
@@ -248,12 +250,29 @@ export function VersionedTestRunner({ testId, identifier, authConfigured, initia
     setIndex((current) => Math.min(orderedQuestions.length - 1, current + 1));
   }
 
+  const swipeRef = useSwipeNavigation({
+    onNext: handleNextQuestion,
+    onPrevious: () => {
+      if (!isInstant) setIndex((current) => Math.max(0, current - 1));
+    },
+  });
+
+  // When time runs out the server submits the saved answers, so leave as after a manual submit.
+  const wasAnswering = useRef(false);
+  const timeUp = Boolean(test && (test.status === "completed" || now >= endsAt));
+  useEffect(() => {
+    if (active) wasAnswering.current = true;
+    else if (wasAnswering.current && timeUp) window.location.assign(buildDashboardTabPath("test"));
+  }, [active, timeUp]);
+
   if (!payload || !test) return <section className="workspace-card"><p role={error ? "alert" : "status"}>{error ?? "Loading test…"}</p></section>;
   const awaitingLaunch = test.assessmentKind === "instant" && !test.startedAt;
   const waitingForQuestions = !awaitingLaunch && now < Date.parse(test.startsAt);
   const finished = test.status === "completed" || (!awaitingLaunch && now >= endsAt);
   const submitted = Boolean(payload.session?.submittedAt);
   const durationLabel = `${test.durationMinutes} min`;
+  // While questions are on screen, only the title and any error stay above them.
+  const answering = active && Boolean(question);
 
   return <div className="test-runner-shell game-page-stack">
     <header className="game-user-banner">
@@ -275,12 +294,12 @@ export function VersionedTestRunner({ testId, identifier, authConfigured, initia
     <div className={awaitingLaunch ? "game-runner-layout" : undefined}>
       <section className="workspace-card pre-test-unified-card">
         <h1 className="pre-test-centered-title">{test.title} ({test.questionCount})</h1>
-        <p className="pre-test-centered-meta">{test.assessmentKind === "instant" ? "Instant Test" : "Test"} · {test.questionCount} questions · {test.durationMinutes} min</p>
+        {answering ? null : <p className="pre-test-centered-meta">{test.assessmentKind === "instant" ? "Instant Test" : "Test"} · {test.questionCount} questions · {test.durationMinutes} min</p>}
         {error ? <p role="alert">{error}</p> : null}
         {finished ? <>
           <p>Results are available.{!payload.session ? " Absent." : " Your saved responses have been submitted."}</p>
           <a className="button" href={`/test-results/${encodeURIComponent(testId)}`}>View results</a>
-        </> : submitted ? <p>Submitted. Results will be available when the test ends.</p> : <>
+        </> : submitted ? <p>Submitted. Results will be available when the test ends.</p> : answering ? null : <>
           <div className="pre-test-guidance-rules-row">
             <div className="pre-test-guidance-column">
               <h2>For best outcome</h2>
@@ -318,7 +337,7 @@ export function VersionedTestRunner({ testId, identifier, authConfigured, initia
             {payload.isCreator ? <button className="button" type="button" disabled={busy || payload.acceptedCount < 4} onClick={() => void action("start")}>Start test</button> : null}
           </> : waitingForQuestions ? <p className="status-chip">Questions begin in {countdown(Date.parse(test.startsAt) - now)}</p> : null}
         </>}
-        <a className="button-secondary" href="/user?view=tests">Back to tests</a>
+        {answering ? null : <a className="button-secondary" href="/user?view=tests">Back to tests</a>}
       </section>
       {awaitingLaunch ? (
         <aside className="workspace-card game-leaderboard-panel">
@@ -329,7 +348,7 @@ export function VersionedTestRunner({ testId, identifier, authConfigured, initia
     </div>
     {active && question ? <>
       <div className={isInstant ? "game-runner-layout" : undefined}>
-        <article className="question-card">
+        <article className="question-card" ref={swipeRef}>
           <div className="question-head"><strong>Question {index + 1} of {orderedQuestions.length}</strong><span role="status">{saveState === "saved" ? "Saved" : saveState === "saving" ? "Saving…" : "Not saved — retrying"}</span></div>
           <p>{question.prompt}</p>
           {question.imageDataUrl ? (

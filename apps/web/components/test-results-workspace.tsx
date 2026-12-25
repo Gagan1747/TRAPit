@@ -38,6 +38,7 @@ type TestResultsPayload = {
   myReportedQuestionCount?: number;
   overallMarks?: number;
   reportedQuestionIds?: string[];
+  seriesInstances?: Array<{ position: number; startsAt: string; testId: string; total: number }>;
   participantResult: {
     correctCount: number;
     elapsedMs: number;
@@ -140,7 +141,30 @@ export function TestResultsWorkspace({ testId }: TestResultsWorkspaceProps) {
     return <p className="muted-text">Loading test results...</p>;
   }
 
-  return <TestResultsContent payload={payload} onPayloadUpdate={setPayload} />;
+  const instances = payload.seriesInstances ?? [];
+
+  return (
+    <>
+      {instances.length > 1 ? (
+        <div className="field">
+          <label htmlFor="test-results-instance">Results for</label>
+          <select
+            className="select-field"
+            id="test-results-instance"
+            value={testId}
+            onChange={(event) => window.location.assign(`/test-results/${encodeURIComponent(event.target.value)}`)}
+          >
+            {instances.map((instance) => (
+              <option key={instance.testId} value={instance.testId}>
+                {formatShortDateTime(instance.startsAt)} ({instance.position}/{instance.total})
+              </option>
+            ))}
+          </select>
+        </div>
+      ) : null}
+      <TestResultsContent payload={payload} onPayloadUpdate={setPayload} />
+    </>
+  );
 }
 
 export function TestResultsContent({

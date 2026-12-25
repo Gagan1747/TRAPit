@@ -321,22 +321,22 @@ describe("canonical appointment store", () => {
     })).rejects.toThrow("Provider unavailable");
   });
 
-  it("preserves snapshots after settings, assignment and tier changes; only first four/ten ACTIVE rows book", async () => {
+  it("preserves snapshots after settings, assignment and tier changes; only first two/ten ACTIVE rows book", async () => {
     fixtures.context!.ownerCategory = "trapit-pro-max";
     for (let index = 0; index < 10; index += 1) fixtures.context!.business.services.push({ id: `extra-${index}`, name: `Extra ${index}`, active: index !== 0, assignedIdentifier: null, locationIds: ["location-1"] });
     const appointment = await store.createApportionAppointment(booking("extra-7"));
     await expect(store.createApportionAppointment(booking("extra-8"))).rejects.toThrow("not bookable");
-    fixtures.context!.ownerCategory = "trapit-pro";
+    fixtures.context!.ownerCategory = "trapit-normal";
     fixtures.context!.providerSettings[OWNER] = { justAddToList: true, appointmentsPerSlot: 6, slotDurationMinutes: 1440 };
     await expect(store.createApportionAppointment(booking("extra-7", "2099-10-06T04:00:00.000Z"))).rejects.toThrow("not bookable");
     await expect(store.createApportionAppointment(booking("extra-2"))).rejects.toThrow("not bookable");
-    await store.createApportionAppointment(booking("extra-1"));
+    await store.createApportionAppointment(booking("consultation", "2099-10-12T04:00:00.000Z"));
     const saved = (await store.listApportionAppointmentsForOwner(OWNER)).find((entry) => entry.id === appointment.id)!;
     expect(saved.bookedSettings).toEqual({ justAddToList: false, appointmentsPerSlot: 1, slotDurationMinutes: 10 });
     expect(saved.justAddToList).toBe(false);
     expect(fixtures.context!.branding.appointmentShareCode).toBe("OLD-QR");
     expect((await persisted()).appointments.find((entry) => entry.id === "old-id")!.history).toEqual(legacy().history);
-    fixtures.context!.ownerCategory = "trapit-normal";
+    fixtures.context!.ownerCategory = "unknown";
     await expect(store.createApportionAppointment(booking("consultation"))).rejects.toThrow("not bookable");
   });
 

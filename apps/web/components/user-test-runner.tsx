@@ -2,16 +2,15 @@
 
 import {
   createPresentedQuestions,
-  formatElapsedTime,
   type GroupJoinRequest,
   type ObjectiveQuestion,
   type TestHistoryEntry,
-  type TestResult,
   type WorkspaceBranding,
 } from "@trapit/testing";
 import { useEffect, useRef, useState } from "react";
 
-import { formatShortDateTime } from "../lib/date-format";
+import { buildDashboardTabPath } from "../lib/link-destination";
+import { useSwipeNavigation } from "../lib/use-swipe-navigation";
 import { VersionedTestRunner } from "./versioned-test-runner";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 
@@ -34,14 +33,6 @@ type DashboardResponse = {
   history: TestHistoryEntry[];
   identifier: string;
   usingFallbackIdentifier: boolean;
-};
-
-type AttemptResponse = {
-  attempt: {
-    result: TestResult;
-  };
-  resultReleaseAt: string | null;
-  resultReleased: boolean;
 };
 
 type ShuffledQuestion = {
@@ -81,9 +72,6 @@ export function UserTestRunner({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [participantName, setParticipantName] = useState(initialParticipantName);
   const [remainingMs, setRemainingMs] = useState<number | null>(null);
-  const [result, setResult] = useState<TestResult | null>(null);
-  const [resultReleaseAt, setResultReleaseAt] = useState<string | null>(null);
-  const [resultReleased, setResultReleased] = useState(false);
   const [startedAt, setStartedAt] = useState<string | null>(null);
   const [test, setTest] = useState<AvailableTest | null>(null);
   const answersRef = useRef<Record<string, number | undefined>>({});
@@ -194,7 +182,7 @@ export function UserTestRunner({
       const query = !authConfigured
         ? `?participantId=${encodeURIComponent(identifierRef.current)}`
         : "";
-      const payload = await readJson<AttemptResponse>(
+      await readJson(
         await fetch(`/api/user/tests/${test.id}/attempt${query}`, {
           body: JSON.stringify({
             answers: answersRef.current,
@@ -213,21 +201,9 @@ export function UserTestRunner({
         }),
       );
 
-      setResult(payload.resultReleased ? payload.attempt.result : null);
-      setResultReleased(payload.resultReleased);
-      setResultReleaseAt(payload.resultReleaseAt);
-      setStartedAt(null);
-      setRemainingMs(null);
-      setFeedback(
-        payload.resultReleased
-          ? options?.dueToTimer
-            ? "Time is up. Your test was submitted automatically."
-            : "Your test has been submitted."
-          : `Your test has been submitted. Results will be released after ${formatShortDateTime(payload.resultReleaseAt ?? test.startsAt)}.`,
-      );
+      window.location.assign(buildDashboardTabPath("test"));
     } catch (error) {
       setFeedback(error instanceof Error ? error.message : "Unable to submit this test.");
-    } finally {
       setIsSubmitting(false);
       isSubmittingRef.current = false;
     }
@@ -283,6 +259,13 @@ export function UserTestRunner({
     setFeedback(null);
   }
 
+  const swipeRef = useSwipeNavigation({
+    onNext: () => {
+      if (activeQuestion && typeof answers[activeQuestion.question.id] === "number") goToNextQuestion();
+    },
+    onPrevious: goToPreviousQuestion,
+  });
+
   function formatCountdown(value: number | null) {
     if (value === null) {
       return "--:--";
@@ -305,41 +288,13 @@ export function UserTestRunner({
 
   if (test?.rulesVersion === 2) return <VersionedTestRunner testId={testId} identifier={identifier} authConfigured={authConfigured} initialParticipantName={initialParticipantName} />;
 
-  if (!test || test.status !== "live" || test.hasAttempt || result || !startedAt) {
+  if (!test || test.status !== "live" || test.hasAttempt || !startedAt) {
     return (
       <div className="workspace-card-stack">
         <section className="workspace-card">
           <p className="eyebrow">Test response</p>
           <h1>{test?.title ?? "Test unavailable"}</h1>
           {feedback ? <p className="muted-text">{feedback}</p> : null}
-          {!resultReleased && resultReleaseAt ? (
-            <p className="muted-text">Results release after {formatShortDateTime(resultReleaseAt)}.</p>
-          ) : null}
-          {result ? (
-            <section className="result-panel">
-              <h3>Result</h3>
-              <p className="muted-text">
-                Correct answers: <strong>{result.correctCount}</strong> out of {result.totalCount}
-              </p>
-              <p className="muted-text">
-                Attempted: <strong>{result.attemptedCount}</strong>
-              </p>
-              <p className="muted-text">
-                Time taken: <strong>{formatElapsedTime(result.elapsedMs)}</strong>
-              </p>
-              {typeof result.rank === "number" ? (
-                <p className="muted-text">
-                  Rank: <strong>{result.rank}</strong>
-                  {typeof result.rankedParticipantCount === "number"
-                    ? ` of ${result.rankedParticipantCount} submitted`
-                    : ""}
-                  {typeof result.assignedParticipantCount === "number"
-                    ? ` (${result.assignedParticipantCount} assigned)`
-                    : ""}
-                </p>
-              ) : null}
-            </section>
-          ) : null}
           <div className="inline-actions">
             <a className="button" href="/user?view=tests">Back to tests</a>
           </div>
@@ -411,7 +366,7 @@ export function UserTestRunner({
         </article>
 
         {activeQuestion && participantName.trim() ? (
-          <article className="question-card" key={activeQuestion.question.id}>
+          <article className="question-card" key={activeQuestion.question.id} ref={swipeRef}>
             <div className="question-head">
               <strong>Question {currentQuestionIndex + 1}</strong>
               <span className="muted-text">{test.questionCount - currentQuestionIndex - 1} remaining</span>

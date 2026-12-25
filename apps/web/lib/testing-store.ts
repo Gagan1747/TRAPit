@@ -1,7 +1,7 @@
 import "server-only";
 
-import { isAppointmentBusinessProfileComplete } from "./appointment-locations";
 import { matchesGroupShareCode } from "./group-invite-path";
+import { storePollImage } from "./poll-image-store";
 import { buildGroupLink, buildTestLink, getPublicBaseUrl } from "./public-links";
 import { reconcileBrowserNotificationIntents, type BrowserSchedule } from "./notification-store";
 import { formatPhoneNumberForDisplay } from "./privacy";
@@ -36,9 +36,6 @@ import {
   createPersistentPollQuestion,
   createPersistentQuestion,
   dedupeParticipantIdentifiers,
-  estimateGroupPaymentSettlementAt,
-  GROUP_PAYMENT_COMMITMENT_MAX_LENGTH,
-  GROUP_PAYMENT_DEFAULT_COMMITMENT,
   normalizeGroupPaymentCommitment,
   GAME_CORRECT_POINTS,
   GAME_INCORRECT_POINTS,
@@ -64,7 +61,22 @@ import {
   migrateApportionDirectory,
   matchApportionIdentity,
   normalizeDraft,
+  assignLegacyTestSeries,
+  getNextTestStartsAt,
+  getTestRepeatStepDays,
+  getTestSeriesTitle,
   normalizePollQuestionDraft,
+  assertPollQuestionsSchedulable,
+  buildPollView,
+  collectPollAnswers,
+  getAnswerablePollQuestions,
+  hasOpenPollReport,
+  replaceReportedPollQuestion,
+  reportPollQuestion,
+  restorePollQuestion,
+  summarizePollQuestions,
+  type PollQuestionSummary,
+  type PollQuestionView,
   participantIdentifiersMatch as identifiersMatch,
   previewQuestionImport,
   previewPollQuestionImport,
@@ -122,6 +134,7 @@ import {
   listPollQuestionsFromBackend,
   listRespondedOpenPollIdsForUserFromBackend,
   listScheduledPollsFromBackend,
+  mutatePollQuestionInBackend,
   recordPollAttemptInBackend,
   recordRegisteredPollAttemptInBackend,
   startScheduledPollInBackend,
@@ -264,7 +277,6 @@ export type AvailableUserTest = {
   groupNames: string[];
   hasAttempt: boolean;
   id: string;
-  isLocked?: boolean;
   isSelfTest: boolean;
   participantGroupIds: string[];
   participantResult?: TestLeaderboardEntry;
@@ -277,6 +289,8 @@ export type AvailableUserTest = {
     participantName: string;
   };
   questionCount: number;
+  repeatStepDays?: number | null;
+  seriesId?: string | null;
   questions: ObjectiveQuestion[];
   startsAt: string;
   status: ScheduledTest["status"];
@@ -581,7 +595,8 @@ function normalizeState(parsed: Partial<TestingWorkspaceState>): TestingWorkspac
       ownerIdentifier: group.ownerIdentifier?.trim() || null,
       ownerLabel: group.ownerLabel?.trim() || null,
       participantIds: dedupe(group.participantIds ?? []),
-      paymentTrackingEnabled: Boolean(group.paymentTrackingEnabled),
+      // Group fees are switched off; past amounts and payment records stay stored.
+      paymentTrackingEnabled: false,
       paymentCommitment: normalizeGroupPaymentCommitment(group.paymentCommitment) || null,
       shareCode: group.shareCode?.trim() || `TRAPIT-GROUP-${createEntityId("access").replace(/-/g, "").toUpperCase()}`,
     })),
@@ -640,7 +655,7 @@ function normalizeState(parsed: Partial<TestingWorkspaceState>): TestingWorkspac
         title: poll.title?.trim() || `${(poll.questionIds ?? []).length} question poll`,
       };
     }),
-    scheduledTests: (parsed.scheduledTests ?? []).map((test) => ({
+    scheduledTests: assignLegacyTestSeries((parsed.scheduledTests ?? []).map((test) => ({
       ...test,
       branding: normalizeWorkspaceBranding(test.branding),
       inviteJoinMode: test.inviteJoinMode ?? "approval-required",
@@ -648,7 +663,7 @@ function normalizeState(parsed: Partial<TestingWorkspaceState>): TestingWorkspac
       participantIds: dedupe(test.participantIds ?? []),
       shareCode: test.shareCode?.trim() || null,
       title: test.title?.trim() || "Scheduled test",
-    })),
+    }))),
     workspaceAppointmentShareCodesByActor: normalizeWorkspaceAppointmentShareCodesByActor(parsed.workspaceAppointmentShareCodesByActor),
     workspaceBranding: normalizeWorkspaceBranding(parsed.workspaceBranding),
     workspaceBrandingByActor,
@@ -848,6 +863,14 @@ function refreshScheduledAssessmentsForGroup(state: TestingWorkspaceState, group
 }
 
 export async function getOrCreateWorkspaceAppointmentShareCode(actorKey?: string | null) {
+  // Skip the costly mutation path on the usual dashboard load, where the code already exists.
+  const snapshot = await readStoreSnapshot();
+  const savedKey = resolveBrandingActorKey(snapshot, actorKey);
+  const savedCode = savedKey ? snapshot.workspaceAppointmentShareCodesByActor[savedKey] : null;
+  if (savedKey && savedCode && snapshot.workspaceBrandingByActor[savedKey]?.appointmentShareCode === savedCode) {
+    return savedCode;
+  }
+
   return withSerializedTestingMutation((state) => {
     const normalizedActorKey = resolveBrandingActorKey(state, actorKey);
 
@@ -899,7 +922,10 @@ export async function listWorkspaceAppointmentBusinesses(query?: string) {
       const name = branding.instituteName?.trim() ?? "";
       const address = branding.address?.trim() ?? "";
 
-      if (!appointmentShareCode || !isAppointmentBusinessProfileComplete(branding)) {
+      // List whatever the booking page can open; strict profile validation belongs to saving.
+      const isBookable = branding.appointmentLocations?.some((location) => location.address?.trim()
+        && (location.workingHours?.trim() || location.dailyHours?.some((day) => day.workingHours?.trim())));
+      if (!appointmentShareCode || !isBookable) {
         return null;
       }
       const business = Object.values(state.apportionDirectory?.businesses ?? {}).find((entry) => matchApportionIdentity(entry.ownerIdentifier, ownerIdentifier));
@@ -917,7 +943,8 @@ export async function listWorkspaceAppointmentBusinesses(query?: string) {
         locations: branding.appointmentLocations ?? [],
         name: name || "Business",
         ownerIdentifier,
-        profileImageDataUrl: branding.profileImageDataUrl ?? branding.imageDataUrl ?? null,
+        imageDataUrl: branding.imageDataUrl ?? null,
+        profileImageDataUrl: branding.profileImageDataUrl ?? null,
         recurringBookingLimit: null as number | null,
         recurringBookingsEnabled: false as boolean,
         slotDurationMinutes: branding.slotDurationMinutes ?? null,
@@ -936,6 +963,7 @@ export async function listWorkspaceAppointmentBusinesses(query?: string) {
       locations: NonNullable<WorkspaceBranding["appointmentLocations"]>;
       name: string;
       ownerIdentifier: string;
+      imageDataUrl: string | null;
       profileImageDataUrl: string | null;
       recurringBookingLimit: number | null;
       recurringBookingsEnabled: boolean;
@@ -1424,11 +1452,13 @@ function filterScheduledTestsForActor(tests: ScheduledTest[], actorId: string | 
 }
 
 function filterPollQuestionsForActor(questions: PersistentPollQuestion[], actorId: string | null) {
+  const current = questions.filter((question) => !question.retiredAt);
+
   if (!actorId) {
-    return questions;
+    return current;
   }
 
-  return questions.filter((question) => question.createdBy === actorId);
+  return current.filter((question) => question.createdBy === actorId);
 }
 
 function filterScheduledPollsForActor(polls: ScheduledPoll[], actorId: string | null) {
@@ -1528,6 +1558,14 @@ function ensureActorOwnsPollQuestion(
   }
 
   return question;
+}
+
+function getStatePollQuestions(state: TestingWorkspaceState, poll: { questionIds: string[] }) {
+  const questionMap = new Map(state.pollQuestions.map((question) => [question.id, question]));
+
+  return poll.questionIds
+    .map((questionId) => questionMap.get(questionId))
+    .filter((question): question is PersistentPollQuestion => Boolean(question));
 }
 
 function hydrateScheduledPolls(state: TestingWorkspaceState) {
@@ -2172,9 +2210,11 @@ export async function listPollQuestions(actorId: string | null = null) {
 }
 
 export async function createPollQuestions(
-  drafts: PollQuestionDraft[],
+  inputDrafts: PollQuestionDraft[],
   actorId: string | null,
 ) {
+  const drafts = await preparePollDrafts(inputDrafts);
+
   if (isDynamoDbPollStoreEnabled()) {
     return withPollStoreFallback(
       () => createPollQuestionsInBackend(drafts, actorId),
@@ -2258,42 +2298,17 @@ export async function deletePollQuestion(questionId: string, actorId: string | n
   return filterPollQuestionsForActor(state.pollQuestions, actorId);
 }
 
-export async function updatePollQuestion(
+async function preparePollDrafts(drafts: PollQuestionDraft[]) {
+  return Promise.all(drafts.map(async (draft) => ({ ...draft, imageUrl: await storePollImage(draft.imageUrl) })));
+}
+
+function updatePollQuestionInState(
+  state: TestingWorkspaceState,
   questionId: string,
   draft: PollQuestionDraft,
-  actorId: string | null = null,
+  actorId: string | null,
 ) {
-  if (isDynamoDbPollStoreEnabled()) {
-    return withPollStoreFallback(
-      () => updatePollQuestionInBackend(questionId, draft, actorId),
-      async () => {
-        const state = await readStore();
-        ensureActorOwnsPollQuestion(state, questionId, actorId);
-        const normalizedDraft = normalizePollQuestionDraft(draft);
-        const validationError = validatePollQuestionDraft(normalizedDraft);
-
-        if (validationError) {
-          throw new Error(validationError);
-        }
-
-        state.pollQuestions = state.pollQuestions.map((question) =>
-          question.id === questionId
-            ? {
-                ...question,
-                ...normalizedDraft,
-                updatedAt: new Date().toISOString(),
-              }
-            : question,
-        );
-        await writeStore(state);
-
-        return filterPollQuestionsForActor(state.pollQuestions, actorId);
-      },
-    );
-  }
-
-  const state = await readStore();
-  ensureActorOwnsPollQuestion(state, questionId, actorId);
+  const question = ensureActorOwnsPollQuestion(state, questionId, actorId);
   const normalizedDraft = normalizePollQuestionDraft(draft);
   const validationError = validatePollQuestionDraft(normalizedDraft);
 
@@ -2301,18 +2316,104 @@ export async function updatePollQuestion(
     throw new Error(validationError);
   }
 
-  state.pollQuestions = state.pollQuestions.map((question) =>
-    question.id === questionId
-      ? {
-          ...question,
-          ...normalizedDraft,
-          updatedAt: new Date().toISOString(),
-        }
-      : question,
-  );
-  await writeStore(state);
+  if (hasOpenPollReport(question)) {
+    const { replacement, retired, updatedPolls } = replaceReportedPollQuestion(question, normalizedDraft, state.scheduledPolls);
+    const pollsById = new Map(updatedPolls.map((poll) => [poll.id, poll]));
+    state.pollQuestions = [replacement, ...state.pollQuestions.map((entry) => entry.id === questionId ? retired : entry)];
+    state.scheduledPolls = state.scheduledPolls.map((poll) => pollsById.get(poll.id) ?? poll);
+    return;
+  }
 
-  return filterPollQuestionsForActor(state.pollQuestions, actorId);
+  state.pollQuestions = state.pollQuestions.map((entry) =>
+    entry.id === questionId ? { ...entry, ...normalizedDraft, updatedAt: new Date().toISOString() } : entry,
+  );
+}
+
+export async function updatePollQuestion(
+  questionId: string,
+  draft: PollQuestionDraft,
+  actorId: string | null = null,
+) {
+  const [preparedDraft] = await preparePollDrafts([draft]);
+  const applyToFile = async () => {
+    const state = await readStore();
+    updatePollQuestionInState(state, questionId, preparedDraft, actorId);
+    await writeStore(state);
+    return filterPollQuestionsForActor(state.pollQuestions, actorId);
+  };
+
+  if (isDynamoDbPollStoreEnabled()) {
+    return withPollStoreFallback(
+      () => updatePollQuestionInBackend(questionId, preparedDraft, actorId),
+      applyToFile,
+    );
+  }
+
+  return applyToFile();
+}
+
+async function changePollQuestion(
+  questionId: string,
+  actorId: string | null,
+  change: (question: PersistentPollQuestion) => PersistentPollQuestion,
+) {
+  const applyToFile = async () => {
+    const state = await readStore();
+    const question = ensureActorOwnsPollQuestion(state, questionId, actorId);
+    state.pollQuestions = state.pollQuestions.map((entry) => entry.id === questionId ? change(question) : entry);
+    await writeStore(state);
+    return filterPollQuestionsForActor(state.pollQuestions, actorId);
+  };
+
+  if (isDynamoDbPollStoreEnabled()) {
+    return withPollStoreFallback(
+      () => mutatePollQuestionInBackend(questionId, actorId, change),
+      applyToFile,
+    );
+  }
+
+  return applyToFile();
+}
+
+export async function setPollQuestionTag(questionId: string, isTagged: boolean, actorId: string | null) {
+  return changePollQuestion(questionId, actorId, (question) => ({ ...question, isTagged, updatedAt: new Date().toISOString() }));
+}
+
+export async function restoreReportedPollQuestion(questionId: string, actorId: string | null) {
+  return changePollQuestion(questionId, actorId, (question) => restorePollQuestion(question));
+}
+
+/** Only someone who voted in an ended poll can report one of its visible questions. */
+export async function reportPollResultQuestion(input: {
+  identifier: string;
+  pollId: string;
+  questionId: string;
+  reason: string;
+}) {
+  const identifier = normalizeParticipantIdentifier(input.identifier);
+  const viewer = { identifier, isRegistered: true, responseUserId: identifier };
+  const readFromFile = async () => {
+    const state = await readStore();
+    const poll = hydrateScheduledPolls(state).find((entry) => entry.id === input.pollId);
+    if (!poll) throw new Error("The selected poll could not be found.");
+    return buildParticipantPollSummary({
+      attempts: state.pollAttempts.filter((attempt) => attempt.pollId === poll.id),
+      identifier,
+      poll,
+      questions: getStatePollQuestions(state, poll),
+    });
+  };
+  const view = isDynamoDbPollStoreEnabled()
+    ? await withPollStoreFallback(() => getPollByIdFromBackend(input.pollId, viewer), readFromFile)
+    : await readFromFile();
+
+  if (view.isCreator || !view.hasSubmitted || view.poll.status !== "completed"
+    || !view.summary.some((entry) => entry.questionId === input.questionId)) {
+    throw new Error("You can report a question only from the results of a poll you voted in.");
+  }
+
+  await changePollQuestion(input.questionId, null, (question) =>
+    reportPollQuestion(question, { pollId: input.pollId, reason: input.reason, reporterIdentifier: identifier }));
 }
 
 export async function listScheduledPolls(actorId: string | null = null) {
@@ -2338,58 +2439,37 @@ export async function createScheduledPoll(input: CreateScheduledPollStoreInput) 
 }
 
 async function createScheduledPollWithoutNotifications(input: CreateScheduledPollStoreInput) {
+  const applyToFile = async () => {
+    const state = await readStore();
+    const questionIds = dedupe(input.questionIds);
+
+    if (!questionIds.length) {
+      throw new Error("Select at least one poll question.");
+    }
+
+    assertPollQuestionsSchedulable(questionIds.map((questionId) => ensureActorOwnsPollQuestion(state, questionId, input.createdBy)));
+
+    const participantGroupIds = dedupe(input.participantGroupIds);
+
+    if (!participantGroupIds.length) {
+      throw new Error("Select at least one group for this poll.");
+    }
+
+    const scheduledPolls = buildScheduledPollRecords(input, questionIds, participantGroupIds);
+    state.scheduledPolls = [...scheduledPolls, ...state.scheduledPolls];
+    await writeStore(state);
+
+    return filterScheduledPollsForActor(hydrateScheduledPolls(state), input.createdBy);
+  };
+
   if (isDynamoDbPollStoreEnabled()) {
     return withPollStoreFallback(
       () => createScheduledPollInBackend(input),
-      async () => {
-        const state = await readStore();
-        const questionIds = dedupe(input.questionIds);
-
-        if (!questionIds.length) {
-          throw new Error("Select at least one poll question.");
-        }
-
-        for (const questionId of questionIds) {
-          ensureActorOwnsPollQuestion(state, questionId, input.createdBy);
-        }
-
-        const participantGroupIds = dedupe(input.participantGroupIds);
-
-        if (!participantGroupIds.length) {
-          throw new Error("Select at least one group for this poll.");
-        }
-
-        const scheduledPolls = buildScheduledPollRecords(input, questionIds, participantGroupIds);
-        state.scheduledPolls = [...scheduledPolls, ...state.scheduledPolls];
-        await writeStore(state);
-
-        return filterScheduledPollsForActor(hydrateScheduledPolls(state), input.createdBy);
-      },
+      applyToFile,
     );
   }
 
-  const state = await readStore();
-  const questionIds = dedupe(input.questionIds);
-
-  if (!questionIds.length) {
-    throw new Error("Select at least one poll question.");
-  }
-
-  for (const questionId of questionIds) {
-    ensureActorOwnsPollQuestion(state, questionId, input.createdBy);
-  }
-
-  const participantGroupIds = dedupe(input.participantGroupIds);
-
-  if (!participantGroupIds.length) {
-    throw new Error("Select at least one group for this poll.");
-  }
-
-  const scheduledPolls = buildScheduledPollRecords(input, questionIds, participantGroupIds);
-  state.scheduledPolls = [...scheduledPolls, ...state.scheduledPolls];
-  await writeStore(state);
-
-  return filterScheduledPollsForActor(hydrateScheduledPolls(state), input.createdBy);
+  return applyToFile();
 }
 
 export async function updateScheduledPoll(input: CreateScheduledPollStoreInput & { pollId: string }) {
@@ -2400,184 +2480,111 @@ export async function updateScheduledPoll(input: CreateScheduledPollStoreInput &
 }
 
 async function updateScheduledPollWithoutNotifications(input: CreateScheduledPollStoreInput & { pollId: string }) {
+  const applyToFile = async () => {
+    const state = await readStore();
+    const existingPoll = ensureActorOwnsScheduledPoll(state, input.pollId, input.createdBy);
+
+    if (!existingPoll.seriesId && existingPoll.status !== "scheduled") {
+      throw new Error("Only polls that have not started can be edited.");
+    }
+
+    const questionIds = dedupe(input.questionIds);
+
+    if (!questionIds.length) {
+      throw new Error("Select at least one poll question.");
+    }
+
+    assertPollQuestionsSchedulable(questionIds.map((questionId) => ensureActorOwnsPollQuestion(state, questionId, input.createdBy)));
+
+    const participantGroupIds = dedupe(input.participantGroupIds);
+
+    if (!participantGroupIds.length) {
+      throw new Error("Select at least one group for this poll.");
+    }
+
+    const startsAtMs = new Date(input.startsAt).getTime();
+    const endsAtMs = new Date(input.endsAt).getTime();
+
+    if (Number.isNaN(startsAtMs)) {
+      throw new Error("Choose a valid poll start date and time.");
+    }
+
+    if (Number.isNaN(endsAtMs)) {
+      throw new Error("Choose a valid poll end date and time.");
+    }
+
+    if (endsAtMs <= startsAtMs) {
+      throw new Error("Poll end time must be after the start time.");
+    }
+
+    const timestamp = new Date().toISOString();
+    const anonymous = input.generateQrCode && input.participantType === "open" ? true : input.anonymous;
+
+    if (replaceFuturePollSeriesRecords(state, existingPoll, input, questionIds, participantGroupIds)) {
+      await writeStore(state);
+      return filterScheduledPollsForActor(hydrateScheduledPolls(state), input.createdBy);
+    }
+
+    state.scheduledPolls = state.scheduledPolls.map((poll) =>
+      poll.id === input.pollId
+        ? {
+            ...poll,
+            anonymous,
+            branding: normalizeWorkspaceBranding(input.branding) ?? poll.branding ?? null,
+            creatorDisplayName: input.creatorDisplayName?.trim() || poll.creatorDisplayName || null,
+            creatorIdentifier: input.creatorIdentifier?.trim() || poll.creatorIdentifier || null,
+            endsAt: input.endsAt,
+            openPollRequiresRegistration: input.participantType === "open" ? Boolean(input.openPollRequiresRegistration) : false,
+            participantGroupIds,
+            participantType: input.participantType,
+            questionIds,
+            shareCode: input.generateQrCode
+              ? poll.shareCode ?? `TRAPIT-POLL-${createEntityId("access").replace(/-/g, "").toUpperCase()}`
+              : null,
+            startsAt: input.startsAt,
+            title: input.title.trim(),
+            updatedAt: timestamp,
+          }
+        : poll,
+    );
+
+    await writeStore(state);
+
+    return filterScheduledPollsForActor(hydrateScheduledPolls(state), input.createdBy);
+  };
+
   if (isDynamoDbPollStoreEnabled()) {
     return withPollStoreFallback(
       () => updateScheduledPollInBackend(input),
-      async () => {
-        const state = await readStore();
-        const existingPoll = ensureActorOwnsScheduledPoll(state, input.pollId, input.createdBy);
-
-        if (!existingPoll.seriesId && existingPoll.status !== "scheduled") {
-          throw new Error("Only polls that have not started can be edited.");
-        }
-
-        const questionIds = dedupe(input.questionIds);
-
-        if (!questionIds.length) {
-          throw new Error("Select at least one poll question.");
-        }
-
-        for (const questionId of questionIds) {
-          ensureActorOwnsPollQuestion(state, questionId, input.createdBy);
-        }
-
-        const participantGroupIds = dedupe(input.participantGroupIds);
-
-        if (!participantGroupIds.length) {
-          throw new Error("Select at least one group for this poll.");
-        }
-
-        const startsAtMs = new Date(input.startsAt).getTime();
-        const endsAtMs = new Date(input.endsAt).getTime();
-
-        if (Number.isNaN(startsAtMs)) {
-          throw new Error("Choose a valid poll start date and time.");
-        }
-
-        if (Number.isNaN(endsAtMs)) {
-          throw new Error("Choose a valid poll end date and time.");
-        }
-
-        if (endsAtMs <= startsAtMs) {
-          throw new Error("Poll end time must be after the start time.");
-        }
-
-        const timestamp = new Date().toISOString();
-        const anonymous = input.generateQrCode && input.participantType === "open" ? true : input.anonymous;
-
-        if (replaceFuturePollSeriesRecords(state, existingPoll, input, questionIds, participantGroupIds)) {
-          await writeStore(state);
-          return filterScheduledPollsForActor(hydrateScheduledPolls(state), input.createdBy);
-        }
-
-        state.scheduledPolls = state.scheduledPolls.map((poll) =>
-          poll.id === input.pollId
-            ? {
-                ...poll,
-                anonymous,
-                branding: normalizeWorkspaceBranding(input.branding) ?? poll.branding ?? null,
-                creatorDisplayName: input.creatorDisplayName?.trim() || poll.creatorDisplayName || null,
-                creatorIdentifier: input.creatorIdentifier?.trim() || poll.creatorIdentifier || null,
-                endsAt: input.endsAt,
-                openPollRequiresRegistration: input.participantType === "open" ? Boolean(input.openPollRequiresRegistration) : false,
-                participantGroupIds,
-                participantType: input.participantType,
-                questionIds,
-                shareCode: input.generateQrCode
-                  ? poll.shareCode ?? `TRAPIT-POLL-${createEntityId("access").replace(/-/g, "").toUpperCase()}`
-                  : null,
-                startsAt: input.startsAt,
-                title: input.title.trim(),
-                updatedAt: timestamp,
-              }
-            : poll,
-        );
-
-        await writeStore(state);
-
-        return filterScheduledPollsForActor(hydrateScheduledPolls(state), input.createdBy);
-      },
+      applyToFile,
     );
   }
 
-  const state = await readStore();
-  const existingPoll = ensureActorOwnsScheduledPoll(state, input.pollId, input.createdBy);
-
-  if (!existingPoll.seriesId && existingPoll.status !== "scheduled") {
-    throw new Error("Only polls that have not started can be edited.");
-  }
-
-  const questionIds = dedupe(input.questionIds);
-
-  if (!questionIds.length) {
-    throw new Error("Select at least one poll question.");
-  }
-
-  for (const questionId of questionIds) {
-    ensureActorOwnsPollQuestion(state, questionId, input.createdBy);
-  }
-
-  const participantGroupIds = dedupe(input.participantGroupIds);
-
-  if (!participantGroupIds.length) {
-    throw new Error("Select at least one group for this poll.");
-  }
-
-  const startsAtMs = new Date(input.startsAt).getTime();
-  const endsAtMs = new Date(input.endsAt).getTime();
-
-  if (Number.isNaN(startsAtMs)) {
-    throw new Error("Choose a valid poll start date and time.");
-  }
-
-  if (Number.isNaN(endsAtMs)) {
-    throw new Error("Choose a valid poll end date and time.");
-  }
-
-  if (endsAtMs <= startsAtMs) {
-    throw new Error("Poll end time must be after the start time.");
-  }
-
-  const timestamp = new Date().toISOString();
-  const anonymous = input.generateQrCode && input.participantType === "open" ? true : input.anonymous;
-
-  if (replaceFuturePollSeriesRecords(state, existingPoll, input, questionIds, participantGroupIds)) {
-    await writeStore(state);
-    return filterScheduledPollsForActor(hydrateScheduledPolls(state), input.createdBy);
-  }
-
-  state.scheduledPolls = state.scheduledPolls.map((poll) =>
-    poll.id === input.pollId
-      ? {
-          ...poll,
-          anonymous,
-          branding: normalizeWorkspaceBranding(input.branding) ?? poll.branding ?? null,
-          creatorDisplayName: input.creatorDisplayName?.trim() || poll.creatorDisplayName || null,
-          creatorIdentifier: input.creatorIdentifier?.trim() || poll.creatorIdentifier || null,
-          endsAt: input.endsAt,
-          openPollRequiresRegistration: input.participantType === "open" ? Boolean(input.openPollRequiresRegistration) : false,
-          participantGroupIds,
-          participantType: input.participantType,
-          questionIds,
-          shareCode: input.generateQrCode
-            ? poll.shareCode ?? `TRAPIT-POLL-${createEntityId("access").replace(/-/g, "").toUpperCase()}`
-            : null,
-          startsAt: input.startsAt,
-          title: input.title.trim(),
-          updatedAt: timestamp,
-        }
-      : poll,
-  );
-
-  await writeStore(state);
-
-  return filterScheduledPollsForActor(hydrateScheduledPolls(state), input.createdBy);
+  return applyToFile();
 }
 
 export async function startScheduledPoll(input: { actorId: string | null; pollId: string }) {
-  const apply = (poll: ScheduledPoll) => ({ ...buildPollStartUpdate(poll), updatedAt: new Date().toISOString() });
+  const applyToFile = async () => {
+    const state = await readStore();
+    const poll = ensureActorOwnsScheduledPoll(state, input.pollId, input.actorId);
+    const started = { ...buildPollStartUpdate(poll), updatedAt: new Date().toISOString() };
+    const questions = getStatePollQuestions(state, poll);
+    if (questions.length && !getAnswerablePollQuestions(poll, questions).length) {
+      throw new Error("Every question in this poll has an open report. Resolve it in the Question Pool first.");
+    }
+    state.scheduledPolls = state.scheduledPolls.map((entry) => (entry.id === poll.id ? { ...entry, ...started } : entry));
+    await writeStore(state);
+    return filterScheduledPollsForActor(hydrateScheduledPolls(state), input.actorId);
+  };
 
   if (isDynamoDbPollStoreEnabled()) {
     return withPollStoreFallback(
       () => startScheduledPollInBackend(input),
-      async () => {
-        const state = await readStore();
-        const poll = ensureActorOwnsScheduledPoll(state, input.pollId, input.actorId);
-        const started = apply(poll);
-        state.scheduledPolls = state.scheduledPolls.map((entry) => (entry.id === poll.id ? { ...entry, ...started } : entry));
-        await writeStore(state);
-        return filterScheduledPollsForActor(hydrateScheduledPolls(state), input.actorId);
-      },
+      applyToFile,
     );
   }
 
-  const state = await readStore();
-  const poll = ensureActorOwnsScheduledPoll(state, input.pollId, input.actorId);
-  const started = apply(poll);
-  state.scheduledPolls = state.scheduledPolls.map((entry) => (entry.id === poll.id ? { ...entry, ...started } : entry));
-  await writeStore(state);
-
-  return filterScheduledPollsForActor(hydrateScheduledPolls(state), input.actorId);
+  return applyToFile();
 }
 
 export async function stopScheduledPoll(input: { actorId: string | null; pollId: string }) {
@@ -3341,216 +3348,6 @@ export async function toggleGroupAttendanceTracking(input: {
   return state.participantGroups;
 }
 
-export async function toggleGroupPaymentTracking(input: {
-  enabled?: boolean;
-  groupId: string;
-  linkedPayoutAccountId?: string | null;
-  monthlyPaymentAmountInr?: number | null;
-  ownerIdentifier: string;
-  paymentCommitment?: string | null;
-}) {
-  const state = await readStore();
-  reconcileGroupMemberships(state);
-  const group = state.participantGroups.find((entry) => entry.id === input.groupId);
-
-  if (!group) {
-    throw new Error("Group not found.");
-  }
-
-  if (!group.ownerIdentifier || !identifiersMatch(group.ownerIdentifier, input.ownerIdentifier)) {
-    throw new Error("Only the group creator can update payment settings.");
-  }
-
-  const nextEnabled = typeof input.enabled === "boolean"
-    ? input.enabled
-    : !Boolean(group.paymentTrackingEnabled);
-  const nextAmount = input.monthlyPaymentAmountInr !== undefined
-    ? (typeof input.monthlyPaymentAmountInr === "number" && Number.isFinite(input.monthlyPaymentAmountInr) && input.monthlyPaymentAmountInr > 0
-      ? Math.round(input.monthlyPaymentAmountInr)
-      : null)
-    : (group.monthlyPaymentAmountInr ?? null);
-
-  if (nextEnabled && (!nextAmount || nextAmount <= 0)) {
-    throw new Error("Enter a valid monthly payment amount in INR.");
-  }
-
-  const rawCommitment = typeof input.paymentCommitment === "string" ? input.paymentCommitment.replace(/\s+/g, " ").trim() : null;
-  if (rawCommitment !== null && rawCommitment.length > GROUP_PAYMENT_COMMITMENT_MAX_LENGTH) {
-    throw new Error(`The payment commitment must be at most ${GROUP_PAYMENT_COMMITMENT_MAX_LENGTH} characters.`);
-  }
-  const nextCommitment = rawCommitment !== null ? rawCommitment : (group.paymentCommitment ?? "");
-  if (nextEnabled && !nextCommitment) {
-    throw new Error("Explain why you are asking for payment before enabling it (up to 100 characters).");
-  }
-
-  const nextLinkedPayoutAccountId = nextEnabled
-    ? (input.linkedPayoutAccountId?.trim() || group.linkedPayoutAccountId?.trim() || null)
-    : (group.linkedPayoutAccountId ?? null);
-
-  const timestamp = new Date().toISOString();
-  state.participantGroups = state.participantGroups.map((entry) =>
-    entry.id === group.id
-      ? {
-          ...entry,
-          linkedPayoutAccountId: nextLinkedPayoutAccountId,
-          monthlyPaymentAmountInr: nextAmount,
-          paymentCommitment: nextCommitment || null,
-          paymentTrackingEnabled: nextEnabled,
-          updatedAt: timestamp,
-        }
-      : entry,
-  );
-
-  await writeStore(state);
-  return state.participantGroups;
-}
-
-export function getPendingCumulativeGroupMonths(input: {
-  groupCreatedAt?: string | null;
-  membership: GroupMembershipRecord;
-  targetMonthKey: string;
-}): string[] {
-  const targetMatch = input.targetMonthKey.trim().match(/^(\d{4})-(\d{2})$/);
-  if (!targetMatch) {
-    throw new Error("A valid payment month (YYYY-MM) is required.");
-  }
-  const targetYear = Number.parseInt(targetMatch[1], 10);
-  const targetMonth0 = Number.parseInt(targetMatch[2], 10) - 1;
-  if (!Number.isFinite(targetYear) || !Number.isFinite(targetMonth0) || targetMonth0 < 0 || targetMonth0 > 11) {
-    throw new Error("A valid payment month (YYYY-MM) is required.");
-  }
-  const targetMonthIndex = targetYear * 12 + targetMonth0;
-
-  if (input.membership.status === "left" || input.membership.status === "removed") {
-    throw new Error("Inactive or former group members cannot make group payments.");
-  }
-
-  const boundaryCandidates: number[] = [];
-  for (const iso of [input.membership.joinedAt, input.membership.createdAt, input.groupCreatedAt]) {
-    if (!iso) continue;
-    const parsed = new Date(iso);
-    if (!Number.isNaN(parsed.getTime())) {
-      boundaryCandidates.push(parsed.getFullYear() * 12 + parsed.getMonth());
-    }
-  }
-  const startMonthIndex = boundaryCandidates.length > 0
-    ? Math.max(...boundaryCandidates)
-    : targetMonthIndex;
-
-  if (targetMonthIndex < startMonthIndex) {
-    throw new Error("Payment cannot be made for months before joining the group.");
-  }
-
-  const pendingMonthKeys: string[] = [];
-  const paymentsByMonthKey = input.membership.paymentsByMonthKey ?? {};
-
-  for (let idx = startMonthIndex; idx <= targetMonthIndex; idx += 1) {
-    const year = Math.floor(idx / 12);
-    const month0 = ((idx % 12) + 12) % 12;
-    const key = `${year}-${String(month0 + 1).padStart(2, "0")}`;
-    if (!paymentsByMonthKey[key]) {
-      pendingMonthKeys.push(key);
-    }
-  }
-
-  return pendingMonthKeys;
-}
-
-export async function recordGroupMonthlyPayment(input: {
-  amountInr: number;
-  autopayMonths?: number;
-  autopaySubscriptionId?: string | null;
-  commitmentText?: string | null;
-  groupId: string;
-  memberIdentifier: string;
-  membershipId?: string | null;
-  monthKey: string;
-  monthKeys?: string[];
-  orderId?: string | null;
-  paidAt?: string;
-  paymentId?: string | null;
-}) {
-  const state = await readStore();
-  reconcileGroupMemberships(state);
-  const group = state.participantGroups.find((entry) => entry.id === input.groupId);
-
-  if (!group) {
-    throw new Error("Group not found.");
-  }
-
-  const monthKey = (input.monthKey ?? "").trim();
-  if (!/^\d{4}-\d{2}$/.test(monthKey)) {
-    throw new Error("A valid payment month (YYYY-MM) is required.");
-  }
-
-  const perMonthFeeInr = Math.round(Number(group.monthlyPaymentAmountInr || input.amountInr));
-  if (!Number.isFinite(perMonthFeeInr) || perMonthFeeInr <= 0) {
-    throw new Error("A valid payment amount is required.");
-  }
-
-  const paidAt = input.paidAt?.trim() || new Date().toISOString();
-  const autopayMonths = input.autopayMonths ?? 6;
-  const autopayExpiryDate = new Date(paidAt);
-  autopayExpiryDate.setMonth(autopayExpiryDate.getMonth() + autopayMonths);
-  const autopayExpiresAt = autopayExpiryDate.toISOString();
-
-  let matched = false;
-  state.groupMemberships = (state.groupMemberships ?? []).map((record) => {
-    if (matched) return record;
-    const isTarget = input.membershipId
-      ? record.id === input.membershipId
-      : record.groupId === group.id
-        && (record.status === "member" || record.status === "creator")
-        && identifiersMatch(record.userIdentifier, input.memberIdentifier);
-    if (!isTarget) return record;
-    matched = true;
-
-    const computedPendingMonths = getPendingCumulativeGroupMonths({
-      groupCreatedAt: group.createdAt,
-      membership: record,
-      targetMonthKey: monthKey,
-    });
-    const monthsToRecord = Array.isArray(input.monthKeys) && input.monthKeys.length > 0
-      ? input.monthKeys.filter((key) => /^\d{4}-\d{2}$/.test(key))
-      : (computedPendingMonths.length > 0 ? computedPendingMonths : [monthKey]);
-
-    const nextPayments = { ...(record.paymentsByMonthKey ?? {}) };
-    for (const key of monthsToRecord) {
-      nextPayments[key] = {
-        amountInr: perMonthFeeInr,
-        commitmentText: input.commitmentText?.trim() || null,
-        estimatedSettlementAt: estimateGroupPaymentSettlementAt(paidAt),
-        orderId: input.orderId?.trim() || null,
-        paidAt,
-        paymentId: input.paymentId?.trim() || null,
-        settledAt: null,
-        settlementStatus: "processing",
-        transactionId: input.paymentId?.trim() || null,
-      };
-    }
-
-    return {
-      ...record,
-      autopayCancelledAt: null,
-      autopayEnabled: true,
-      autopayExpiresAt,
-      autopayMonths,
-      autopayStartedAt: record.autopayStartedAt ?? paidAt,
-      autopayStatus: "active" as const,
-      autopaySubscriptionId: input.autopaySubscriptionId?.trim() || record.autopaySubscriptionId || null,
-      paymentsByMonthKey: nextPayments,
-      updatedAt: paidAt,
-    };
-  });
-
-  if (!matched) {
-    throw new Error("Group membership record not found.");
-  }
-
-  await writeStore(state);
-  return state.groupMemberships;
-}
-
 export async function applyGroupPaymentSettlementUpdate(input: {
   estimatedSettlementAt?: string | null;
   orderId?: string | null;
@@ -3649,86 +3446,6 @@ export async function listProcessingGroupPaymentTransfers() {
   }
 
   return Array.from(transfers.values());
-}
-
-export function describeGroupPayment(group: ParticipantGroup) {
-  const isPaid = Boolean(group.paymentTrackingEnabled && (group.monthlyPaymentAmountInr ?? 0) > 0);
-
-  return {
-    commitmentText: isPaid ? group.paymentCommitment?.trim() || GROUP_PAYMENT_DEFAULT_COMMITMENT : null,
-    isPaid,
-    monthlyAmountInr: isPaid ? group.monthlyPaymentAmountInr ?? null : null,
-  };
-}
-
-export async function getPaidGroupForJoin(groupId: string, memberIdentifier: string) {
-  const state = await readStore();
-  reconcileGroupMemberships(state);
-  const group = state.participantGroups.find((entry) => entry.id === groupId);
-
-  if (!group || !group.paymentTrackingEnabled || !group.monthlyPaymentAmountInr || group.monthlyPaymentAmountInr <= 0) {
-    throw new Error("This group does not take payments.");
-  }
-
-  const records = (state.groupMemberships ?? []).filter(
-    (record) => record.groupId === group.id && identifiersMatch(record.userIdentifier, memberIdentifier),
-  );
-
-  if (records.some((record) => record.status === "member" || record.status === "creator")) {
-    throw new Error("You are already part of this group.");
-  }
-
-  if (records.some((record) => record.status === "removed" || record.status === "rejected")) {
-    throw new Error("The group creator has to approve your access before you can pay.");
-  }
-
-  return group;
-}
-
-export function getGroupPaymentMonthKeys(count: number, now = new Date()) {
-  const shifted = new Date(now.getTime() + (5 * 60 + 30) * 60 * 1000);
-  const keys: string[] = [];
-
-  for (let offset = 0; offset < count; offset += 1) {
-    const month = new Date(Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth() + offset, 1));
-    keys.push(`${month.getUTCFullYear()}-${String(month.getUTCMonth() + 1).padStart(2, "0")}`);
-  }
-
-  return keys;
-}
-
-export async function joinPaidGroupAfterPayment(input: {
-  autopaySubscriptionId?: string | null;
-  commitmentText?: string | null;
-  groupId: string;
-  memberIdentifier: string;
-  memberLabel: string;
-  monthKeys: string[];
-  orderId: string;
-  paymentId: string;
-}) {
-  const state = await readStore();
-  const normalizedIdentifier = normalizeParticipantIdentifier(input.memberIdentifier);
-
-  await addParticipantToGroup(state, {
-    groupId: input.groupId,
-    participantIdentifier: normalizedIdentifier,
-    participantLabel: input.memberLabel,
-  });
-  await writeStore(state);
-
-  return recordGroupMonthlyPayment({
-    amountInr: 0,
-    autopayMonths: 6,
-    autopaySubscriptionId: input.autopaySubscriptionId ?? null,
-    commitmentText: input.commitmentText ?? null,
-    groupId: input.groupId,
-    memberIdentifier: normalizedIdentifier,
-    monthKey: input.monthKeys[0],
-    monthKeys: input.monthKeys,
-    orderId: input.orderId,
-    paymentId: input.paymentId,
-  });
 }
 
 export async function toggleGroupMemberAdmin(input: {
@@ -4167,6 +3884,21 @@ export async function getParticipantGroupInviteByShareCode(
   const matchedAdminProfile = matchedAdminIdentifier
     ? state.participants.find((participant) => identifiersMatch(participant.identifier, matchedAdminIdentifier!))
     : null;
+  const ownerProfile = group.ownerIdentifier
+    ? state.participants.find((participant) => identifiersMatch(participant.identifier, group.ownerIdentifier!))
+    : null;
+  const ownerName = group.ownerIdentifier
+    ? [
+        ownerProfile?.label,
+        ...state.scheduledTests
+          .filter((test) => test.creatorIdentifier && identifiersMatch(test.creatorIdentifier, group.ownerIdentifier!))
+          .map((test) => test.creatorDisplayName),
+      ].map((name) => name?.trim()).find((name) => name && !identifiersMatch(name, group.ownerIdentifier!)) ?? null
+    : null;
+  const nextTest = hydrateScheduledTests(state)
+    .filter((test) => test.status === "scheduled" && test.assessmentKind !== "instant"
+      && test.participantGroupIds.includes(group.id) && new Date(test.startsAt).getTime() > Date.now())
+    .sort((left, right) => left.startsAt.localeCompare(right.startsAt))[0];
 
   return {
     access: {
@@ -4174,13 +3906,19 @@ export async function getParticipantGroupInviteByShareCode(
       isGroupMember,
       requestStatus: isGroupMember ? "accepted" : latestRequest?.status ?? null,
     },
+    creator: group.ownerIdentifier
+      ? {
+          maskedPhone: formatPhoneNumberForDisplay(group.ownerIdentifier),
+          name: ownerName,
+        }
+      : null,
+    nextTest: nextTest ? { startsAt: nextTest.startsAt, title: nextTest.title } : null,
     group: {
       description: group.description,
       id: group.id,
       inviteJoinMode: "approval-required" as const,
       name: group.name,
       ownerIdentifier: group.ownerIdentifier,
-      payment: describeGroupPayment(group),
       shareCode: group.shareCode,
     },
     introducedByAdminIdentifier: matchedAdminIdentifier,
@@ -4433,6 +4171,33 @@ export async function listScheduledTests(actorId: string | null = null) {
   return filterScheduledTestsForActor(hydrateScheduledTests(state), actorId);
 }
 
+// Tests and Rapid tests created in a usage period; self-tests are unlimited and not counted.
+export async function countAssessmentsCreatedInPeriod(input: {
+  createdBy: string | null;
+  creatorIdentifier: string | null;
+  endsAt: string;
+  excludeTestId?: string;
+  includeGames: boolean;
+  startsAt: string;
+}) {
+  const state = await readStoreSnapshot();
+  const start = new Date(input.startsAt).getTime();
+  const end = new Date(input.endsAt).getTime();
+  const isInPeriod = (value: string) => new Date(value).getTime() >= start && new Date(value).getTime() < end;
+  const isSelfTest = (test: ScheduledTest) => Boolean(input.creatorIdentifier)
+    && !test.participantGroupIds.length
+    && test.participantIds.length === 1
+    && identifiersMatch(test.participantIds[0], input.creatorIdentifier!);
+  const testCount = filterScheduledTestsForActor(state.scheduledTests, input.createdBy)
+    .filter((test) => test.id !== input.excludeTestId && isInPeriod(test.createdAt) && !isSelfTest(test))
+    .length;
+  const gameCount = input.includeGames && input.creatorIdentifier
+    ? state.games.filter((game) => identifiersMatch(game.creatorIdentifier, input.creatorIdentifier!) && isInPeriod(game.createdAt)).length
+    : 0;
+
+  return testCount + gameCount;
+}
+
 function assertAssessmentName(value: string, label: string) {
   const safeValue = (value ?? "").trim();
   if (!safeValue || Array.from(safeValue).length > 30) {
@@ -4477,12 +4242,73 @@ export async function createScheduledTestsBatch(inputs: Array<Parameters<typeof 
     return [];
   }
   await recoverBrowserSchedulingNotifications();
+  const stepDays = inputs.length > 1 ? getTestRepeatStepDays(inputs[0].startsAt, inputs[1].startsAt) : null;
+  const series = stepDays && !inputs[0].seriesId
+    ? { repeatStepDays: stepDays, seriesId: createEntityId("test-series") }
+    : null;
   let result: ScheduledTest[] = [];
   for (const input of inputs) {
-    result = await createScheduledTestWithoutNotifications(input);
+    result = await createScheduledTestWithoutNotifications({ ...input, ...series });
   }
   await recoverBrowserSchedulingNotifications();
   return result;
+}
+
+/** Sets how many instances of a recurring test are still to run; finished and launched ones are never touched. */
+export async function resizeScheduledTestSeries(input: {
+  actorIdentifier?: string | null;
+  createdBy: string | null;
+  remaining: number;
+  seriesId: string;
+}) {
+  const state = await readStore();
+  const instances = hydrateScheduledTests(state)
+    .filter((test) => test.seriesId === input.seriesId)
+    .sort((left, right) => Date.parse(left.startsAt) - Date.parse(right.startsAt));
+  if (!instances.length) throw new Error("Recurring test not found.");
+  instances.forEach((test) => ensureActorOwnsScheduledTest(state, test.id, input.createdBy));
+
+  const pending = instances.filter((test) => test.status !== "completed");
+  if (!pending.length) throw new Error("Every instance of this test has already finished.");
+  const isLaunched = (test: ScheduledTest) => test.status === "live" || Boolean(test.countdownStartedAt || test.participantSessions?.length);
+  const minimum = Math.max(1, pending.filter(isLaunched).length);
+  if (!Number.isInteger(input.remaining) || input.remaining < minimum || input.remaining > 10) {
+    throw new Error(`Choose between ${minimum} and 10 remaining instances.`);
+  }
+
+  if (input.remaining < pending.length) {
+    const removed = new Set(pending.filter((test) => !isLaunched(test)).slice(-(pending.length - input.remaining)).map((test) => test.id));
+    await withSerializedTestingMutation((current) => {
+      current.scheduledTests = current.scheduledTests.filter((test) => !removed.has(test.id));
+    });
+  } else if (input.remaining > pending.length) {
+    const template = pending[pending.length - 1];
+    const stepDays = template.repeatStepDays;
+    if (!stepDays) throw new Error("This test's repeat interval is unknown. Schedule a new recurring test instead.");
+    let startsAt = instances[instances.length - 1].startsAt;
+    await createScheduledTestsBatch(Array.from({ length: input.remaining - pending.length }, () => {
+      startsAt = getNextTestStartsAt(startsAt, stepDays);
+      return {
+        actorIdentifier: input.actorIdentifier,
+        assessmentKind: template.assessmentKind,
+        branding: template.branding,
+        createdBy: input.createdBy,
+        creatorDisplayName: template.creatorDisplayName,
+        durationMinutes: template.durationMinutes,
+        participantGroupIds: template.participantGroupIds,
+        participantIds: template.participantGroupIds.length ? [] : template.participantIds,
+        poolId: template.poolId,
+        questionCount: template.questionCount,
+        repeatStepDays: stepDays,
+        sendWhatsAppNotification: template.sendWhatsAppNotification,
+        seriesId: input.seriesId,
+        startsAt,
+        title: getTestSeriesTitle(template.title).slice(0, 30),
+      };
+    }));
+  }
+
+  return listScheduledTests(input.createdBy);
 }
 
 async function createScheduledTestWithoutNotifications(input: {
@@ -4497,7 +4323,9 @@ async function createScheduledTestWithoutNotifications(input: {
   participantIds: string[];
   poolId: string;
   questionCount: number;
+  repeatStepDays?: number | null;
   sendWhatsAppNotification?: boolean;
+  seriesId?: string | null;
   startsAt: string;
   title?: string | null;
   titleSuffix?: string | null;
@@ -4580,6 +4408,8 @@ async function createScheduledTestWithoutNotifications(input: {
     ),
     resolvedParticipantIdentifiers,
     sendWhatsAppNotification: Boolean(input.sendWhatsAppNotification),
+    seriesId: input.seriesId ?? null,
+    repeatStepDays: input.repeatStepDays ?? null,
     shareCode: null,
     startsAt: input.startsAt,
     status: kind === "instant" || new Date(input.startsAt).getTime() - 60_000 > Date.now() ? "scheduled" : "live",
@@ -4843,72 +4673,6 @@ export async function listUserHistory(identifier: string) {
   );
 }
 
-function getCurrentIstMonthKey(now = new Date()) {
-  const shifted = new Date(now.getTime() + (5 * 60 + 30) * 60 * 1000);
-  const year = shifted.getUTCFullYear();
-  const month = String(shifted.getUTCMonth() + 1).padStart(2, "0");
-  return `${year}-${month}`;
-}
-
-function isGroupMemberEligibleForPaidGroupAccess(
-  state: TestingWorkspaceState,
-  group: ParticipantGroup,
-  normalizedIdentifier: string,
-  monthKey = getCurrentIstMonthKey(),
-) {
-  if (!group.paymentTrackingEnabled || !group.monthlyPaymentAmountInr || group.monthlyPaymentAmountInr <= 0) {
-    return true;
-  }
-  if (group.ownerIdentifier && identifiersMatch(group.ownerIdentifier, normalizedIdentifier)) {
-    return true;
-  }
-  if ((group.adminIdentifiers ?? []).some((adminId) => identifiersMatch(adminId, normalizedIdentifier))) {
-    return true;
-  }
-  const membership = (state.groupMemberships ?? []).find(
-    (record) =>
-      record.groupId === group.id
-      && (record.status === "member" || record.status === "creator")
-      && identifiersMatch(record.userIdentifier, normalizedIdentifier),
-  );
-  return Boolean(membership?.paymentsByMonthKey?.[monthKey]?.paidAt);
-}
-
-function canParticipantAccessGroupIds(
-  state: TestingWorkspaceState,
-  groupIds: string[],
-  normalizedIdentifier: string,
-  monthKey = getCurrentIstMonthKey(),
-) {
-  if (!groupIds.length) return true;
-  const participantProfileIds = state.participants
-    .filter((participant) => identifiersMatch(participant.identifier, normalizedIdentifier))
-    .map((participant) => participant.id);
-  const matchingGroups = state.participantGroups.filter(
-    (group) =>
-      groupIds.includes(group.id)
-      && ((group.ownerIdentifier && identifiersMatch(group.ownerIdentifier, normalizedIdentifier))
-        || group.participantIds.some((participantId) => participantProfileIds.includes(participantId))),
-  );
-  if (!matchingGroups.length) {
-    const anyPaidGroupInList = state.participantGroups.some(
-      (group) => groupIds.includes(group.id) && group.paymentTrackingEnabled && (group.monthlyPaymentAmountInr ?? 0) > 0,
-    );
-    return !anyPaidGroupInList;
-  }
-  return matchingGroups.some((group) => isGroupMemberEligibleForPaidGroupAccess(state, group, normalizedIdentifier, monthKey));
-}
-
-// A member who has not paid for the month a test starts in still sees the test, but locked.
-function isTestLockedByPayment(state: TestingWorkspaceState, test: ScheduledTest, normalizedIdentifier: string) {
-  if (!test.participantGroupIds.length) return false;
-  if (test.creatorIdentifier && identifiersMatch(test.creatorIdentifier, normalizedIdentifier)) return false;
-  if (state.attempts.some((attempt) => attempt.testId === test.id && identifiersMatch(attempt.userId, normalizedIdentifier))) return false;
-  if ((test.participantSessions ?? []).some((entry) => identifiersMatch(entry.identifier, normalizedIdentifier))) return false;
-
-  return !canParticipantAccessGroupIds(state, test.participantGroupIds, normalizedIdentifier, getCurrentIstMonthKey(new Date(test.startsAt)));
-}
-
 export async function listAvailableTestsForParticipant(
   identifier: string,
 ): Promise<AvailableUserTest[]> {
@@ -4972,7 +4736,6 @@ export async function listAvailableTestsForParticipant(
         attempt.testId === scheduledTest.id && identifiersMatch(attempt.userId, normalizedIdentifier),
     ),
     id: scheduledTest.id,
-    isLocked: isTestLockedByPayment(state, scheduledTest, normalizedIdentifier),
     isSelfTest: scheduledTest.participantGroupIds.length === 0
       && scheduledTest.resolvedParticipantIdentifiers.length === 1
       && identifiersMatch(scheduledTest.resolvedParticipantIdentifiers[0], normalizedIdentifier),
@@ -4995,6 +4758,8 @@ export async function listAvailableTestsForParticipant(
       };
     })(),
     questionCount: scheduledTest.questionCount,
+    seriesId: scheduledTest.seriesId ?? null,
+    repeatStepDays: scheduledTest.repeatStepDays ?? null,
     questions: scheduledTest.rulesVersion === 2 ? [] : scheduledTest.questionIds
       .map((questionId) => questionMap.get(questionId))
       .filter((question): question is PersistentQuestion => Boolean(question)),
@@ -5091,19 +4856,12 @@ export async function listAvailablePollsForParticipant(identifier: string): Prom
       return poll.participantType === "open" && respondedPollIds.has(poll.id);
     })
     .map((poll) => {
-      const hasSubmitted = respondedPollIds.has(poll.id);
-      const isCreator = Boolean(poll.creatorIdentifier && identifiersMatch(poll.creatorIdentifier, normalizedIdentifier));
-      const unlockedGroupIds = getParticipantGroupIdsForIdentifier(state, normalizedIdentifier, getCurrentIstMonthKey(new Date(poll.startsAt)));
-
       return {
         ...poll,
         groupNames: poll.participantGroupIds.map(
           (groupId) => state.participantGroups.find((group) => group.id === groupId)?.name ?? "Unknown group",
         ),
-        hasSubmitted,
-        isLocked: !hasSubmitted && !isCreator
-          && poll.participantGroupIds.length > 0
-          && !poll.participantGroupIds.some((groupId) => unlockedGroupIds.has(groupId)),
+        hasSubmitted: respondedPollIds.has(poll.id),
       };
     })
     .sort((leftPoll, rightPoll) => {
@@ -5118,17 +4876,14 @@ export async function listAvailablePollsForParticipant(identifier: string): Prom
     });
 }
 
-function getParticipantGroupIdsForIdentifier(state: TestingWorkspaceState, normalizedIdentifier: string, monthKey = getCurrentIstMonthKey()) {
+function getParticipantGroupIdsForIdentifier(state: TestingWorkspaceState, normalizedIdentifier: string) {
   const participantProfileIds = state.participants
     .filter((participant) => identifiersMatch(participant.identifier, normalizedIdentifier))
     .map((participant) => participant.id);
 
   return new Set(
     state.participantGroups
-      .filter((group) =>
-        group.participantIds.some((participantId) => participantProfileIds.includes(participantId))
-        && isGroupMemberEligibleForPaidGroupAccess(state, group, normalizedIdentifier, monthKey),
-      )
+      .filter((group) => group.participantIds.some((participantId) => participantProfileIds.includes(participantId)))
       .map((group) => group.id),
   );
 }
@@ -5142,7 +4897,7 @@ function canAccessGroupSharedPoll(
     return true;
   }
 
-  const participantGroupIds = getParticipantGroupIdsForIdentifier(state, normalizedIdentifier, getCurrentIstMonthKey(new Date(poll.startsAt)));
+  const participantGroupIds = getParticipantGroupIdsForIdentifier(state, normalizedIdentifier);
 
   return poll.participantGroupIds.some((groupId) => participantGroupIds.has(groupId));
 }
@@ -5220,7 +4975,6 @@ function getPublicPollAccess(
       inviteJoinMode: group.inviteJoinMode,
       name: group.name,
       ownerIdentifier: group.ownerIdentifier,
-      payment: describeGroupPayment(group),
       shareCode: group.shareCode,
     },
     isGroupMember,
@@ -5235,32 +4989,15 @@ function buildParticipantPollSummary(input: {
   questions: PersistentPollQuestion[];
 }) {
   const normalizedIdentifier = normalizeParticipantIdentifier(input.identifier);
-  const hasSubmitted = input.attempts.some((attempt) => identifiersMatch(attempt.userId, normalizedIdentifier));
-  const isCreator = Boolean(
-    input.poll.creatorIdentifier && identifiersMatch(input.poll.creatorIdentifier, normalizedIdentifier),
-  );
-  const isRecurringResultPublished = !input.poll.seriesId || input.poll.status === "completed";
-  const canViewResults = isRecurringResultPublished && (isCreator || hasSubmitted);
-  const summary = input.questions.map((question) => ({
-    optionSelectionCounts: question.options.map(
-      (_, optionIndex) =>
-        input.attempts.filter((attempt) => attempt.answers[question.id] === optionIndex).length,
-    ),
-    options: question.options,
-    prompt: question.prompt,
-    questionId: question.id,
-    topic: question.topic,
-    totalResponses: input.attempts.length,
-  }));
 
-  return {
-    canViewResults,
-    hasSubmitted,
+  return buildPollView({
+    attempts: input.attempts,
+    hasSubmitted: input.attempts.some((attempt) => identifiersMatch(attempt.userId, normalizedIdentifier)),
+    isCreator: Boolean(input.poll.creatorIdentifier && identifiersMatch(input.poll.creatorIdentifier, normalizedIdentifier)),
+    isRegistered: true,
     poll: input.poll,
     questions: input.questions,
-    summary: canViewResults ? summary : [],
-    totalResponses: canViewResults ? input.attempts.length : null,
-  };
+  });
 }
 
 export async function getParticipantPollById(pollId: string, identifier: string) {
@@ -5396,15 +5133,8 @@ function applyPublicPollAccessToPayload(
     canViewResults: boolean;
     hasSubmitted: boolean;
     poll: ScheduledPoll;
-    questions: PersistentPollQuestion[];
-    summary: Array<{
-      optionSelectionCounts: number[];
-      options: string[];
-      prompt: string;
-      questionId: string;
-      topic: string;
-      totalResponses: number;
-    }>;
+    questions: PollQuestionView[];
+    summary: PollQuestionSummary[];
     totalResponses: number | null;
   },
   viewer?: {
@@ -5457,220 +5187,51 @@ export async function getPollByShareCode(
   },
 ) {
   const state = await readStore();
-  const payload = isDynamoDbPollStoreEnabled()
-    ? await withPollStoreFallback(
-      () => getPollByShareCodeFromBackend(shareCode, viewer),
-      async () => {
-        const normalizedShareCode = shareCode.trim().toUpperCase();
-        const poll = hydrateScheduledPolls(state).find(
-          (entry) => entry.shareCode?.trim().toUpperCase() === normalizedShareCode,
-        );
+  const readFromFile = async () => {
+    const normalizedShareCode = shareCode.trim().toUpperCase();
+    const poll = hydrateScheduledPolls(state).find(
+      (entry) => entry.shareCode?.trim().toUpperCase() === normalizedShareCode,
+    );
 
-        if (!poll) {
-          throw new Error("The selected poll could not be found.");
-        }
+    if (!poll) {
+      throw new Error("The selected poll could not be found.");
+    }
 
-        const questionMap = new Map(state.pollQuestions.map((question) => [question.id, question]));
-        const questions = poll.questionIds
-          .map((questionId) => questionMap.get(questionId))
-          .filter((question): question is PersistentPollQuestion => Boolean(question));
-        const attempts = state.pollAttempts.filter((attempt) => attempt.pollId === poll.id);
-        const viewerResponseUserId = viewer?.responseUserId ?? null;
-        const hasSubmitted = viewerResponseUserId
-          ? attempts.some((attempt) => identifiersMatch(attempt.userId, viewerResponseUserId))
-          : false;
-        const isCreator = Boolean(viewer?.sub && poll.createdBy && viewer.sub === poll.createdBy);
-        const isRecurringResultPublished = !poll.seriesId || poll.status === "completed";
-        const canViewResults = isRecurringResultPublished
-          && (isCreator || Boolean(viewer?.isRegistered && hasSubmitted));
-        const summary = questions.map((question) => ({
-          optionSelectionCounts: question.options.map(
-            (_, optionIndex) =>
-              attempts.filter((attempt) => attempt.answers[question.id] === optionIndex).length,
-          ),
-          options: question.options,
-          prompt: question.prompt,
-          questionId: question.id,
-          topic: question.topic,
-          totalResponses: attempts.length,
-        }));
-
-        return {
-          canViewResults,
-          poll,
-          questions,
-          hasSubmitted,
-          summary: canViewResults ? summary : [],
-          totalResponses: attempts.length,
-        };
-      },
-    )
-    : await (async () => {
-      const normalizedShareCode = shareCode.trim().toUpperCase();
-      const poll = hydrateScheduledPolls(state).find(
-        (entry) => entry.shareCode?.trim().toUpperCase() === normalizedShareCode,
-      );
-
-      if (!poll) {
-        throw new Error("The selected poll could not be found.");
-      }
-
-      const questionMap = new Map(state.pollQuestions.map((question) => [question.id, question]));
-      const questions = poll.questionIds
-        .map((questionId) => questionMap.get(questionId))
-        .filter((question): question is PersistentPollQuestion => Boolean(question));
-      const attempts = state.pollAttempts.filter((attempt) => attempt.pollId === poll.id);
-      const viewerResponseUserId = viewer?.responseUserId ?? null;
-      const hasSubmitted = viewerResponseUserId
+    const attempts = state.pollAttempts.filter((attempt) => attempt.pollId === poll.id);
+    const viewerResponseUserId = viewer?.responseUserId ?? null;
+    const view = buildPollView({
+      attempts,
+      hasSubmitted: viewerResponseUserId
         ? attempts.some((attempt) => identifiersMatch(attempt.userId, viewerResponseUserId))
-        : false;
-      const isCreator = Boolean(viewer?.sub && poll.createdBy && viewer.sub === poll.createdBy);
-      const isRecurringResultPublished = !poll.seriesId || poll.status === "completed";
-      const canViewResults = isRecurringResultPublished
-        && (isCreator || Boolean(viewer?.isRegistered && hasSubmitted));
-      const summary = questions.map((question) => ({
-        optionSelectionCounts: question.options.map(
-          (_, optionIndex) =>
-            attempts.filter((attempt) => attempt.answers[question.id] === optionIndex).length,
-        ),
-        options: question.options,
-        prompt: question.prompt,
-        questionId: question.id,
-        topic: question.topic,
-        totalResponses: attempts.length,
-      }));
+        : false,
+      isCreator: Boolean(
+        (viewer?.sub && poll.createdBy && viewer.sub === poll.createdBy)
+        || (viewer?.identifier && poll.creatorIdentifier && identifiersMatch(poll.creatorIdentifier, viewer.identifier)),
+      ),
+      isRegistered: Boolean(viewer?.isRegistered),
+      poll,
+      questions: getStatePollQuestions(state, poll),
+    });
 
-      return {
-        canViewResults,
-        poll,
-        questions,
-        hasSubmitted,
-        summary: canViewResults ? summary : [],
-        totalResponses: attempts.length,
-      };
-    })();
+    return { ...view, totalResponses: attempts.length };
+  };
+  const payload = isDynamoDbPollStoreEnabled()
+    ? await withPollStoreFallback(() => getPollByShareCodeFromBackend(shareCode, viewer), readFromFile)
+    : await readFromFile();
 
   return applyPublicPollAccessToPayload(state, payload, viewer);
 }
 
-export async function recordPollAttempt(input: {
-  answers: Record<string, number | undefined>;
+type PollAttemptInput = {
+  answers: Record<string, AnswerValue | undefined>;
   completedAt: string;
-  isRegistered?: boolean;
   participantName?: string;
-  shareCode: string;
   startedAt: string;
   userId: string;
-}) {
-  if (isDynamoDbPollStoreEnabled()) {
-    const state = await readStore();
-    const normalizedShareCode = input.shareCode.trim().toUpperCase();
-    const scheduledPolls = await withPollStoreFallback(
-      () => listAllScheduledPollsFromBackend(),
-      async () => hydrateScheduledPolls(state),
-    );
-    const poll = scheduledPolls.find((entry) => entry.shareCode?.trim().toUpperCase() === normalizedShareCode);
+};
 
-    if (!poll) {
-      throw new Error("The selected poll could not be found.");
-    }
-
-    ensureCanSubmitPublicPoll(state, poll, input);
-
-    return withPollStoreFallback(
-      () => recordPollAttemptInBackend(input),
-      async () => {
-        const normalizedUserId = normalizeParticipantIdentifier(input.userId);
-        const poll = hydrateScheduledPolls(state).find(
-          (entry) => entry.shareCode?.trim().toUpperCase() === normalizedShareCode,
-        );
-
-        if (!poll) {
-          throw new Error("The selected poll could not be found.");
-        }
-
-        ensureCanSubmitPublicPoll(state, poll, input);
-
-        if (poll.status === "scheduled") {
-          throw new Error("This poll is not live yet.");
-        }
-
-        if (poll.status === "completed") {
-          throw new Error("This poll is no longer available.");
-        }
-
-        if (
-          state.pollAttempts.some(
-            (attempt) => attempt.pollId === poll.id && identifiersMatch(attempt.userId, normalizedUserId),
-          )
-        ) {
-          throw new Error("This poll has already been submitted.");
-        }
-
-        const questionMap = new Map(state.pollQuestions.map((question) => [question.id, question]));
-        const questions = poll.questionIds
-          .map((questionId) => questionMap.get(questionId))
-          .filter((question): question is PersistentPollQuestion => Boolean(question));
-        const startedAtMs = new Date(input.startedAt).getTime();
-        const completedAtMs = new Date(input.completedAt).getTime();
-        const startsAtMs = new Date(poll.startsAt).getTime();
-        const endsAtMs = new Date(poll.endsAt).getTime();
-
-        if (completedAtMs < startsAtMs) {
-          throw new Error("This poll is not live yet.");
-        }
-
-        if (completedAtMs > endsAtMs) {
-          throw new Error("This poll is no longer available.");
-        }
-
-        const participantName = input.participantName?.trim() || undefined;
-
-        for (const question of questions) {
-          const answer = input.answers[question.id];
-
-          if (typeof answer !== "number" || answer < 0 || answer >= question.options.length) {
-            throw new Error("Answer every poll question before submitting.");
-          }
-        }
-
-        if (Number.isNaN(startedAtMs) || Number.isNaN(completedAtMs) || completedAtMs < startedAtMs) {
-          throw new Error("The poll session timestamps are invalid.");
-        }
-
-        const attempt: PollAttempt = {
-          answers: questions.reduce<Record<string, number>>((accumulator, question) => {
-            accumulator[question.id] = input.answers[question.id] as number;
-            return accumulator;
-          }, {}),
-          completedAt: input.completedAt,
-          id: createEntityId("poll-attempt"),
-          participantName,
-          pollId: poll.id,
-          startedAt: input.startedAt,
-          userId: normalizedUserId,
-        };
-
-        state.pollAttempts = [attempt, ...state.pollAttempts];
-        await writeStore(state);
-
-        return attempt;
-      },
-    );
-  }
-
-  const state = await readStore();
+async function savePollAttemptToFile(state: TestingWorkspaceState, poll: ScheduledPoll, input: PollAttemptInput) {
   const normalizedUserId = normalizeParticipantIdentifier(input.userId);
-  const normalizedShareCode = input.shareCode.trim().toUpperCase();
-  const poll = hydrateScheduledPolls(state).find(
-    (entry) => entry.shareCode?.trim().toUpperCase() === normalizedShareCode,
-  );
-
-  if (!poll) {
-    throw new Error("The selected poll could not be found.");
-  }
-
-  ensureCanSubmitPublicPoll(state, poll, input);
 
   if (poll.status === "scheduled") {
     throw new Error("This poll is not live yet.");
@@ -5688,201 +5249,25 @@ export async function recordPollAttempt(input: {
     throw new Error("This poll has already been submitted.");
   }
 
-  const questionMap = new Map(state.pollQuestions.map((question) => [question.id, question]));
-  const questions = poll.questionIds
-    .map((questionId) => questionMap.get(questionId))
-    .filter((question): question is PersistentPollQuestion => Boolean(question));
   const startedAtMs = new Date(input.startedAt).getTime();
   const completedAtMs = new Date(input.completedAt).getTime();
-  const startsAtMs = new Date(poll.startsAt).getTime();
-  const endsAtMs = new Date(poll.endsAt).getTime();
 
-  if (completedAtMs < startsAtMs) {
+  if (completedAtMs < new Date(poll.startsAt).getTime()) {
     throw new Error("This poll is not live yet.");
   }
 
-  if (completedAtMs > endsAtMs) {
+  if (completedAtMs > new Date(poll.endsAt).getTime()) {
     throw new Error("This poll is no longer available.");
   }
 
-  const participantName = input.participantName?.trim() || undefined;
-
-  for (const question of questions) {
-    const answer = input.answers[question.id];
-
-    if (typeof answer !== "number" || answer < 0 || answer >= question.options.length) {
-      throw new Error("Answer every poll question before submitting.");
-    }
-  }
-
-  const attempt: PollAttempt = {
-    answers: input.answers,
-    completedAt: input.completedAt,
-    id: createEntityId("poll-attempt"),
-    participantName,
-    pollId: poll.id,
-    startedAt: input.startedAt,
-    userId: normalizedUserId,
-  };
-
-  state.pollAttempts = [attempt, ...state.pollAttempts];
-  await writeStore(state);
-
-  return attempt;
-}
-
-export async function recordParticipantPollAttempt(input: {
-  answers: Record<string, number | undefined>;
-  completedAt: string;
-  participantName?: string;
-  pollId: string;
-  startedAt: string;
-  userId: string;
-}) {
-  const state = await readStore();
-  const normalizedUserId = normalizeParticipantIdentifier(input.userId);
-
-  if (isDynamoDbPollStoreEnabled()) {
-    const scheduledPolls = await withPollStoreFallback(
-      () => listAllScheduledPollsFromBackend(),
-      async () => hydrateScheduledPolls(state),
-    );
-    const poll = scheduledPolls.find((entry) => entry.id === input.pollId);
-
-    if (!poll) {
-      throw new Error("The selected poll could not be found.");
-    }
-
-    if (!canAccessGroupSharedPoll(state, poll, normalizedUserId)) {
-      throw new Error("You do not have access to this poll.");
-    }
-
-    return withPollStoreFallback(
-      () => recordRegisteredPollAttemptInBackend(input),
-      async () => {
-        if (
-          state.pollAttempts.some(
-            (attempt) => attempt.pollId === poll.id && identifiersMatch(attempt.userId, normalizedUserId),
-          )
-        ) {
-          throw new Error("This poll has already been submitted.");
-        }
-
-        const questionMap = new Map(state.pollQuestions.map((question) => [question.id, question]));
-        const questions = poll.questionIds
-          .map((questionId) => questionMap.get(questionId))
-          .filter((question): question is PersistentPollQuestion => Boolean(question));
-        const startedAtMs = new Date(input.startedAt).getTime();
-        const completedAtMs = new Date(input.completedAt).getTime();
-        const startsAtMs = new Date(poll.startsAt).getTime();
-        const endsAtMs = new Date(poll.endsAt).getTime();
-
-        if (poll.status === "scheduled") {
-          throw new Error("This poll is not live yet.");
-        }
-
-        if (poll.status === "completed") {
-          throw new Error("This poll is no longer available.");
-        }
-
-        if (completedAtMs < startsAtMs) {
-          throw new Error("This poll is not live yet.");
-        }
-
-        if (completedAtMs > endsAtMs) {
-          throw new Error("This poll is no longer available.");
-        }
-
-        for (const question of questions) {
-          const answer = input.answers[question.id];
-
-          if (typeof answer !== "number" || answer < 0 || answer >= question.options.length) {
-            throw new Error("Answer every poll question before submitting.");
-          }
-        }
-
-        if (Number.isNaN(startedAtMs) || Number.isNaN(completedAtMs) || completedAtMs < startedAtMs) {
-          throw new Error("The poll session timestamps are invalid.");
-        }
-
-        const attempt: PollAttempt = {
-          answers: questions.reduce<Record<string, number>>((accumulator, question) => {
-            accumulator[question.id] = input.answers[question.id] as number;
-            return accumulator;
-          }, {}),
-          completedAt: input.completedAt,
-          id: createEntityId("poll-attempt"),
-          participantName: input.participantName?.trim() || undefined,
-          pollId: poll.id,
-          startedAt: input.startedAt,
-          userId: normalizedUserId,
-        };
-
-        state.pollAttempts = [attempt, ...state.pollAttempts];
-        await writeStore(state);
-
-        return attempt;
-      },
-    );
-  }
-
-  const poll = hydrateScheduledPolls(state).find((entry) => entry.id === input.pollId);
-
-  if (!poll) {
-    throw new Error("The selected poll could not be found.");
-  }
-
-  if (!canAccessGroupSharedPoll(state, poll, normalizedUserId)) {
-    throw new Error("You do not have access to this poll.");
-  }
-
-  if (poll.status === "scheduled") {
-    throw new Error("This poll is not live yet.");
-  }
-
-  if (poll.status === "completed") {
-    throw new Error("This poll is no longer available.");
-  }
-
-  if (
-    state.pollAttempts.some(
-      (attempt) => attempt.pollId === poll.id && identifiersMatch(attempt.userId, normalizedUserId),
-    )
-  ) {
-    throw new Error("This poll has already been submitted.");
-  }
-
-  const questionMap = new Map(state.pollQuestions.map((question) => [question.id, question]));
-  const questions = poll.questionIds
-    .map((questionId) => questionMap.get(questionId))
-    .filter((question): question is PersistentPollQuestion => Boolean(question));
-  const startedAtMs = new Date(input.startedAt).getTime();
-  const completedAtMs = new Date(input.completedAt).getTime();
-  const startsAtMs = new Date(poll.startsAt).getTime();
-  const endsAtMs = new Date(poll.endsAt).getTime();
-
-  if (completedAtMs < startsAtMs) {
-    throw new Error("This poll is not live yet.");
-  }
-
-  if (completedAtMs > endsAtMs) {
-    throw new Error("This poll is no longer available.");
-  }
-
-  for (const question of questions) {
-    const answer = input.answers[question.id];
-
-    if (typeof answer !== "number" || answer < 0 || answer >= question.options.length) {
-      throw new Error("Answer every poll question before submitting.");
-    }
-  }
+  const answers = collectPollAnswers(poll, getStatePollQuestions(state, poll), input.answers);
 
   if (Number.isNaN(startedAtMs) || Number.isNaN(completedAtMs) || completedAtMs < startedAtMs) {
     throw new Error("The poll session timestamps are invalid.");
   }
 
   const attempt: PollAttempt = {
-    answers: input.answers,
+    answers,
     completedAt: input.completedAt,
     id: createEntityId("poll-attempt"),
     participantName: input.participantName?.trim() || undefined,
@@ -5897,6 +5282,85 @@ export async function recordParticipantPollAttempt(input: {
   return attempt;
 }
 
+export async function recordPollAttempt(input: PollAttemptInput & {
+  isRegistered?: boolean;
+  shareCode: string;
+}) {
+  const normalizedShareCode = input.shareCode.trim().toUpperCase();
+  const matchesShareCode = (entry: ScheduledPoll) => entry.shareCode?.trim().toUpperCase() === normalizedShareCode;
+  const applyToFile = async () => {
+    const state = await readStore();
+    const poll = hydrateScheduledPolls(state).find(matchesShareCode);
+
+    if (!poll) {
+      throw new Error("The selected poll could not be found.");
+    }
+
+    ensureCanSubmitPublicPoll(state, poll, input);
+    return savePollAttemptToFile(state, poll, input);
+  };
+
+  if (isDynamoDbPollStoreEnabled()) {
+    const state = await readStore();
+    const scheduledPolls = await withPollStoreFallback(
+      () => listAllScheduledPollsFromBackend(),
+      async () => hydrateScheduledPolls(state),
+    );
+    const poll = scheduledPolls.find(matchesShareCode);
+
+    if (!poll) {
+      throw new Error("The selected poll could not be found.");
+    }
+
+    ensureCanSubmitPublicPoll(state, poll, input);
+
+    return withPollStoreFallback(
+      () => recordPollAttemptInBackend(input),
+      applyToFile,
+    );
+  }
+
+  return applyToFile();
+}
+
+export async function recordParticipantPollAttempt(input: PollAttemptInput & {
+  pollId: string;
+}) {
+  const normalizedUserId = normalizeParticipantIdentifier(input.userId);
+  const findAccessiblePoll = (state: TestingWorkspaceState, polls: ScheduledPoll[]) => {
+    const poll = polls.find((entry) => entry.id === input.pollId);
+
+    if (!poll) {
+      throw new Error("The selected poll could not be found.");
+    }
+
+    if (!canAccessGroupSharedPoll(state, poll, normalizedUserId)) {
+      throw new Error("You do not have access to this poll.");
+    }
+
+    return poll;
+  };
+  const applyToFile = async () => {
+    const state = await readStore();
+    return savePollAttemptToFile(state, findAccessiblePoll(state, hydrateScheduledPolls(state)), input);
+  };
+
+  if (isDynamoDbPollStoreEnabled()) {
+    const state = await readStore();
+    findAccessiblePoll(state, await withPollStoreFallback(
+      () => listAllScheduledPollsFromBackend(),
+      async () => hydrateScheduledPolls(state),
+    ));
+
+    return withPollStoreFallback(
+      () => recordRegisteredPollAttemptInBackend(input),
+      applyToFile,
+    );
+  }
+
+  return applyToFile();
+}
+
 function findVersionedTest(state: TestingWorkspaceState, testId: string) {
   const test = state.scheduledTests.find((entry) => entry.id === testId);
   if (!test || test.rulesVersion !== 2) throw new Error("This test does not support participant sessions.");
@@ -5906,7 +5370,7 @@ function findVersionedTest(state: TestingWorkspaceState, testId: string) {
 function canAccessTest(state: TestingWorkspaceState, test: ScheduledTest, identifier: string) {
   return Boolean(test.creatorIdentifier && identifiersMatch(test.creatorIdentifier, identifier))
     || (test.participantSessions ?? []).some((entry) => identifiersMatch(entry.identifier, identifier))
-    || resolveParticipantIdentifiers(state, [], test.participantGroupIds).some((entry) => identifiersMatch(entry, identifier) && !isTestLockedByPayment(state, test, normalizeParticipantIdentifier(identifier)));
+    || resolveParticipantIdentifiers(state, [], test.participantGroupIds).some((entry) => identifiersMatch(entry, identifier));
 }
 
 function finalizeTestSession(state: TestingWorkspaceState, test: ScheduledTest, session: NonNullable<ScheduledTest["participantSessions"]>[number], completedAt: string) {
@@ -6590,37 +6054,35 @@ export async function getScheduledTestInviteByShareCode(
 ) {
   const state = await readStore();
   const normalizedShareCode = shareCode.trim().toUpperCase();
-  const scheduledTest = hydrateScheduledTests(state).find(
-    (entry) => entry.shareCode?.trim().toUpperCase() === normalizedShareCode,
-  );
+  const hydratedTests = hydrateScheduledTests(state);
+  // Newer tests have no share code of their own, so their links carry the test id.
+  const scheduledTest = hydratedTests.find((entry) => entry.shareCode?.trim().toUpperCase() === normalizedShareCode)
+    ?? hydratedTests.find((entry) => entry.id.toUpperCase() === normalizedShareCode);
 
   if (!scheduledTest) {
     throw new Error("This test invite link is invalid or no longer available.");
-  }
-
-  if (scheduledTest.participantGroupIds.length !== 1) {
-    throw new Error("This test invite is not linked to exactly one group.");
-  }
-
-  const group = state.participantGroups.find((entry) => entry.id === scheduledTest.participantGroupIds[0]);
-
-  if (!group) {
-    throw new Error("The group for this test invite could not be found.");
   }
 
   const normalizedViewerIdentifier = viewerIdentifier?.trim()
     ? normalizeParticipantIdentifier(viewerIdentifier)
     : null;
   const participantMap = getParticipantMap(state);
-  const isGroupMember = normalizedViewerIdentifier
-    ? group.participantIds.some((participantId) => {
-        const participant = participantMap.get(participantId);
+  const belongsTo = (entry: ParticipantGroup) => Boolean(normalizedViewerIdentifier) && (
+    Boolean(entry.ownerIdentifier && identifiersMatch(entry.ownerIdentifier, normalizedViewerIdentifier!))
+    || entry.participantIds.some((participantId) => {
+      const participant = participantMap.get(participantId);
 
-        return participant
-          ? identifiersMatch(participant.identifier, normalizedViewerIdentifier)
-          : false;
-      })
-    : false;
+      return participant ? identifiersMatch(participant.identifier, normalizedViewerIdentifier!) : false;
+    })
+  );
+  const testGroups = state.participantGroups.filter((entry) => scheduledTest.participantGroupIds.includes(entry.id));
+  const group = testGroups.find(belongsTo) ?? testGroups[0];
+
+  if (!group) {
+    throw new Error("The group for this test invite could not be found.");
+  }
+
+  const isGroupMember = belongsTo(group);
   const latestRequest = normalizedViewerIdentifier
     ? state.groupJoinRequests.find(
         (request) =>
@@ -6644,15 +6106,15 @@ export async function getScheduledTestInviteByShareCode(
     group: {
       description: group.description,
       id: group.id,
-      inviteJoinMode: group.inviteJoinMode,
+      // Test links always need the creator's approval for non-members, like group links.
+      inviteJoinMode: "approval-required" as const,
       name: group.name,
       ownerIdentifier: group.ownerIdentifier,
-      payment: describeGroupPayment(group),
     },
     test: {
       durationMinutes: scheduledTest.durationMinutes,
       id: scheduledTest.id,
-      inviteJoinMode: group.inviteJoinMode,
+      inviteJoinMode: "approval-required" as const,
       questionCount: scheduledTest.questionCount,
       shareCode: scheduledTest.shareCode,
       startsAt: scheduledTest.startsAt,
@@ -6672,42 +6134,36 @@ export async function searchUpcomingTestsForUser(query: string, viewerIdentifier
   const state = await readStoreSnapshot();
   const viewer = normalizeParticipantIdentifier(viewerIdentifier);
   const participantMap = getParticipantMap(state);
+  const groupsById = new Map(state.participantGroups.map((group) => [group.id, group]));
+  const belongsTo = (group: ParticipantGroup) => Boolean(group.ownerIdentifier && identifiersMatch(group.ownerIdentifier, viewer))
+    || group.participantIds.some((participantId) => {
+      const participant = participantMap.get(participantId);
+
+      return participant ? identifiersMatch(participant.identifier, viewer) : false;
+    });
 
   return hydrateScheduledTests(state)
     .filter((test) =>
       test.status === "scheduled"
       && test.assessmentKind !== "instant"
-      && Boolean(test.shareCode)
-      && test.participantGroupIds.length === 1
       && test.title.toLowerCase().includes(term),
     )
     .flatMap((test) => {
-      const group = state.participantGroups.find((entry) => entry.id === test.participantGroupIds[0]);
+      const groups = test.participantGroupIds.flatMap((groupId) => groupsById.get(groupId) ?? []);
 
-      if (!group) {
+      // Someone already in one of the groups can see this test on their Test tab.
+      if (groups.some(belongsTo)) {
         return [];
       }
 
-      const isMemberOrOwner = group.participantIds.some((participantId) => {
-        const participant = participantMap.get(participantId);
-
-        return participant ? identifiersMatch(participant.identifier, viewer) : false;
-      }) || Boolean(group.ownerIdentifier && identifiersMatch(group.ownerIdentifier, viewer));
-
-      if (isMemberOrOwner) {
-        return [];
-      }
-
-      return [{
+      return groups.filter((group) => Boolean(group.shareCode)).map((group) => ({
         durationMinutes: test.durationMinutes,
         groupName: group.name,
-        isPaidGroup: Boolean(group.paymentTrackingEnabled && (group.monthlyPaymentAmountInr ?? 0) > 0),
-        monthlyPaymentAmountInr: group.paymentTrackingEnabled ? group.monthlyPaymentAmountInr ?? null : null,
-        shareCode: test.shareCode as string,
+        groupShareCode: group.shareCode as string,
         startsAt: test.startsAt,
         testId: test.id,
         title: test.title,
-      }];
+      }));
     })
     .sort((left, right) => left.startsAt.localeCompare(right.startsAt))
     .slice(0, 20);
@@ -6770,24 +6226,10 @@ export async function requestScheduledTestAccessByShareCode(input: {
   requesterLabel: string;
   shareCode: string;
 }) {
-  const state = await readStore();
   const invite = await getScheduledTestInviteByShareCode(input.shareCode, input.requesterId);
 
   if (invite.access.isGroupMember) {
     throw new Error("You are already part of this group.");
-  }
-
-  if (invite.group.inviteJoinMode === "automatic") {
-    await addParticipantToGroup(state, {
-      groupId: invite.group.id,
-      participantIdentifier: input.requesterId,
-      participantLabel: input.requesterLabel,
-    });
-    await writeStore(state);
-
-    return {
-      mode: "automatic" as const,
-    };
   }
 
   await createGroupJoinRequest({
@@ -6865,6 +6307,20 @@ export async function getTestResults(input: {
   }
 
   const attempts = state.attempts.filter((attempt) => attempt.testId === input.testId);
+  // Finished instances of the same recurring test that this viewer may open, newest first.
+  const series = scheduledTest.seriesId
+    ? hydrateScheduledTests(state)
+      .filter((test) => test.seriesId === scheduledTest.seriesId)
+      .sort((left, right) => Date.parse(left.startsAt) - Date.parse(right.startsAt))
+    : [];
+  const seriesInstances = series
+    .map((test, index) => ({ position: index + 1, startsAt: test.startsAt, testId: test.id, total: series.length, test }))
+    .filter(({ test }) => test.status === "completed" && (
+      input.actorId === null || test.createdBy === input.actorId
+      || test.resolvedParticipantIdentifiers.some((identifier) => identifiersMatch(identifier, normalizedParticipantIdentifier))
+    ))
+    .map(({ test: _test, ...instance }) => instance)
+    .reverse();
   const leaderboard = buildTestLeaderboards(attempts, [scheduledTest])[0];
   const participantEntry = leaderboard.entries.find((entry) =>
     identifiersMatch(entry.participantId, normalizedParticipantIdentifier),
@@ -6958,6 +6414,7 @@ export async function getTestResults(input: {
     myReportedQuestionCount,
     overallMarks,
     reportedQuestionIds,
+    seriesInstances,
     participantResult: participantEntry
       ? {
           completedAt: participantEntry.completedAt,
@@ -7677,14 +7134,8 @@ export async function listGamesForParticipant(participantIdentifier: string) {
   const normalizedIdentifier = normalizeParticipantIdentifier(participantIdentifier);
   const snapshot = await readStoreSnapshot();
   const now = new Date();
-  const canAccessGame = (state: TestingWorkspaceState, game: TestingWorkspaceState["games"][number]) => {
-    if (!findGameParticipant(game, normalizedIdentifier)) return false;
-    if (identifiersMatch(game.creatorIdentifier, normalizedIdentifier)) return true;
-    if (game.completedAt) return true;
-    const groupIds = (game.participantGroupIds ?? [game.participantGroupId]).filter(Boolean);
-    return canParticipantAccessGroupIds(state, groupIds, normalizedIdentifier);
-  };
-  const relevantGames = snapshot.games.filter((game) => canAccessGame(snapshot, game));
+  const canAccessGame = (game: TestingWorkspaceState["games"][number]) => Boolean(findGameParticipant(game, normalizedIdentifier));
+  const relevantGames = snapshot.games.filter(canAccessGame);
   if (!relevantGames.some((game) => gameNeedsLifecycleWrite(snapshot, game, now))) {
     return relevantGames.map((game) => hydrateGame(game, now.getTime(), normalizedIdentifier));
   }
@@ -7693,13 +7144,13 @@ export async function listGamesForParticipant(participantIdentifier: string) {
     const mutationNow = new Date();
 
     for (const game of state.games) {
-      if (!canAccessGame(state, game)) continue;
+      if (!canAccessGame(game)) continue;
       refreshRapidInvitations(state, game);
       advanceGameLifecycle(game, mutationNow);
     }
 
     return state.games
-      .filter((game) => canAccessGame(state, game))
+      .filter(canAccessGame)
       .map((game) => hydrateGame(game, mutationNow.getTime(), normalizedIdentifier));
   });
 }

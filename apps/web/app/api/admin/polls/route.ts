@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { POLL_MAX_DURATION_MS, POLL_SERIES_INSTANCE_COUNT, type PollParticipantType, type PollQuestionDraft, type PollRecurrenceFrequency, type WorkspaceBranding } from "@trapit/testing";
+import { POLL_MAX_DURATION_MS, POLL_SERIES_INSTANCE_COUNT, toCreatorPollQuestion, type PersistentPollQuestion, type PollParticipantType, type PollQuestionDraft, type PollRecurrenceFrequency, type ScheduledPoll, type WorkspaceBranding } from "@trapit/testing";
 
 import { getWorkspaceActor } from "../../../../lib/workspace-actor";
 import { assertCanCreatePollQuestions, assertCanSchedulePoll } from "../../../../lib/user-category-limits";
@@ -10,6 +10,8 @@ import {
   deletePollQuestion,
   listPollQuestions,
   listScheduledPolls,
+  restoreReportedPollQuestion,
+  setPollQuestionTag,
   startScheduledPoll,
   stopScheduledPoll,
   updatePollQuestion,
@@ -28,7 +30,8 @@ type PollBody =
       mode?: "create-questions";
     }
   | {
-      mode?: "delete-question";
+      isTagged?: boolean;
+      mode?: "delete-question" | "restore-question" | "tag-question";
       questionId?: string;
     }
   | {
@@ -70,6 +73,10 @@ type PollBody =
       title?: string;
     };
 
+function respond(pollQuestions: PersistentPollQuestion[], scheduledPolls: ScheduledPoll[]) {
+  return NextResponse.json({ pollQuestions: pollQuestions.map(toCreatorPollQuestion), scheduledPolls });
+}
+
 export async function GET() {
   const actor = await getWorkspaceActor();
 
@@ -83,7 +90,7 @@ export async function GET() {
       listScheduledPolls(actor.sub),
     ]);
 
-    return NextResponse.json({ pollQuestions, scheduledPolls });
+    return respond(pollQuestions, scheduledPolls);
   } catch (error) {
     return NextResponse.json(
       { error: error instanceof Error ? error.message : "Unable to load polls." },
@@ -116,7 +123,7 @@ export async function POST(request: Request) {
 
       const pollQuestions = await createPollQuestions(body.drafts, actor.sub);
       const scheduledPolls = await listScheduledPolls(actor.sub);
-      return NextResponse.json({ pollQuestions, scheduledPolls });
+      return respond(pollQuestions, scheduledPolls);
     }
 
     if (body.mode === "delete-question") {
@@ -127,7 +134,20 @@ export async function POST(request: Request) {
       const pollQuestions = await deletePollQuestion(body.questionId, actor.sub);
       const scheduledPolls = await listScheduledPolls(actor.sub);
 
-      return NextResponse.json({ pollQuestions, scheduledPolls });
+      return respond(pollQuestions, scheduledPolls);
+    }
+
+    if (body.mode === "restore-question" || body.mode === "tag-question") {
+      if (!body.questionId?.trim()) {
+        return NextResponse.json({ error: "Poll question id is required." }, { status: 400 });
+      }
+
+      const pollQuestions = body.mode === "restore-question"
+        ? await restoreReportedPollQuestion(body.questionId, actor.sub)
+        : await setPollQuestionTag(body.questionId, Boolean(body.isTagged), actor.sub);
+      const scheduledPolls = await listScheduledPolls(actor.sub);
+
+      return respond(pollQuestions, scheduledPolls);
     }
 
     if (body.mode === "update-question") {
@@ -142,7 +162,7 @@ export async function POST(request: Request) {
       const pollQuestions = await updatePollQuestion(body.questionId, body.draft, actor.sub);
       const scheduledPolls = await listScheduledPolls(actor.sub);
 
-      return NextResponse.json({ pollQuestions, scheduledPolls });
+      return respond(pollQuestions, scheduledPolls);
     }
 
     if (body.mode === "start-poll" || body.mode === "stop-poll") {
@@ -155,7 +175,7 @@ export async function POST(request: Request) {
         : await stopScheduledPoll({ actorId: actor.sub, pollId: body.pollId });
       const pollQuestions = await listPollQuestions(actor.sub);
 
-      return NextResponse.json({ pollQuestions, scheduledPolls });
+      return respond(pollQuestions, scheduledPolls);
     }
 
     if (body.mode === "schedule-poll") {
@@ -220,7 +240,7 @@ export async function POST(request: Request) {
         title: body.title,
       });
       const pollQuestions = await listPollQuestions(actor.sub);
-      return NextResponse.json({ pollQuestions, scheduledPolls });
+      return respond(pollQuestions, scheduledPolls);
     }
 
     if (body.mode === "update-poll") {
@@ -289,7 +309,7 @@ export async function POST(request: Request) {
         title: body.title,
       });
       const pollQuestions = await listPollQuestions(actor.sub);
-      return NextResponse.json({ pollQuestions, scheduledPolls });
+      return respond(pollQuestions, scheduledPolls);
     }
 
     return NextResponse.json({ error: "A supported poll action is required." }, { status: 400 });

@@ -6,7 +6,7 @@ import { getWorkspaceActor } from "../../../../../lib/workspace-actor";
 export async function GET(request: Request) {
   const actor = await getWorkspaceActor(request);
   if (!actor?.identifier) return NextResponse.json({ error: "Signed-in access is required." }, { status: 403 });
-  return NextResponse.json({ invitations: await listApportionInvitationsForActor(actor.identifier) });
+  return NextResponse.json({ invitations: await listApportionInvitationsForActor(actor.identifier), viewerIdentifier: actor.identifier });
 }
 
 export async function PATCH(request: Request) {

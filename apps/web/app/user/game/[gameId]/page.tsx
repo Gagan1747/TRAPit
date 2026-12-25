@@ -1,5 +1,6 @@
 import { getSessionIdentifier } from "@trapit/auth";
 
+import { SessionGuard } from "../../../../components/session-guard";
 import { UserGameRunner } from "../../../../components/user-game-runner";
 import { isWebAuthConfigured } from "../../../../lib/auth-config";
 import { requireWebSession } from "../../../../lib/session";
@@ -15,6 +16,7 @@ export default async function UserGamePage({
 
   return (
     <main className="page-shell test-runner-page-shell">
+      <SessionGuard userId={session.sub} />
       <UserGameRunner
         autoAccept={searchParams.accept === "1"}
         authConfigured={isWebAuthConfigured()}

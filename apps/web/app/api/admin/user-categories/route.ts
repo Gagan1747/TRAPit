@@ -117,8 +117,7 @@ async function buildManagementResponse() {
 
   const tierPriority: Record<NormalUserCategory, number> = {
     "trapit-pro-max": 0,
-    "trapit-pro": 1,
-    "trapit-normal": 2,
+    "trapit-normal": 1,
   };
 
   const managedUsers = Array.from(knownUsers.values())

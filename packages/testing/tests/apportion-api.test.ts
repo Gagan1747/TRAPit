@@ -142,7 +142,7 @@ describe("Apportion API role and service contracts", () => {
     expect(storeApi.cancelApportionAppointment).toHaveBeenCalledOnce();
     expect(storeApi.cancelApportionAppointment).toHaveBeenCalledWith({ appointmentId: "appointment", actorIdentifier: STAFF, reason: "On leave" });
   });
-  it("resolves a Super Admin's own existing business QR share code without granting business creation", async () => {
+  it("resolves share codes for the Super Admin's existing business and for Free users", async () => {
     fixtures.actor = { identifier: OWNER, userCategory: "trapit-normal", isSuperAdmin: true };
     const payload = await (await dashboard.GET(new Request("https://trapit.in/api/user/apportion"))).json();
     expect(payload.appointmentShareCode).toBe("SHARE");
@@ -150,7 +150,7 @@ describe("Apportion API role and service contracts", () => {
     fixtures.actor = { identifier: STAFF, userCategory: "trapit-normal", isSuperAdmin: false };
     fixtures.share.mockClear();
     await dashboard.GET(new Request("https://trapit.in/api/user/apportion"));
-    expect(fixtures.share).not.toHaveBeenCalled();
+    expect(fixtures.share).toHaveBeenCalledWith(STAFF);
   });
   it("loads each owner's context once for a large dashboard including missing contexts", async () => {
     fixtures.appointments = Array.from({ length: 297 }, (_, index) => ({
@@ -261,14 +261,12 @@ describe("Apportion API role and service contracts", () => {
     expect(fixtures.update).toHaveBeenCalledWith(expect.objectContaining({ action: "send-message", actorIdentifier: STAFF, appointmentId: "message-id", message: "Hello" }));
     expect(fixtures.update.mock.calls[0][0]).not.toHaveProperty("authorIdentifier");
   });
-  it("returns historical staff entries and server canManage without generating a Free share code", async () => {
+  it("returns historical staff entries and server canManage", async () => {
     fixtures.appointments = [{ id: "history", ownerIdentifier: OWNER, requesterIdentifier: "+919444444444", assignedStaffIdentifier: STAFF, canManage: false, startsAt: "2027-01-04T04:30:00Z" }];
     const result = await (await dashboard.GET(new Request("https://trapit.in/api/user/apportion"))).json();
     expect(result.ownerAppointments).toEqual(fixtures.appointments);
     expect(result.appointments[0].canManage).toBe(false);
     expect(result.requesterAppointments).toEqual([]);
-    expect(result.appointmentShareCode).toBeNull();
-    expect(fixtures.share).not.toHaveBeenCalled();
   });
   it("keeps staff self-bookings in both received and booked logs", async () => {
     fixtures.appointments = [{ id: "self", ownerIdentifier: OWNER, requesterIdentifier: STAFF, assignedStaffIdentifier: STAFF, canManage: true }];

@@ -9,16 +9,24 @@ import {
   TransactWriteCommand,
 } from "@aws-sdk/lib-dynamodb";
 import {
+  assertPollQuestionsSchedulable,
   buildPollRecurrenceCycles,
   buildPollStartUpdate,
+  buildPollView,
+  collectPollAnswers,
   createEntityId,
   createPersistentPollQuestion,
+  getAnswerablePollQuestions,
+  hasOpenPollReport,
   normalizeWorkspaceBranding,
   normalizePollQuestionDraft,
   normalizeLegacyScheduledPoll,
   planPollStop,
+  replaceReportedPollQuestion,
   resolveScheduledPollStatus,
+  summarizePollQuestions,
   validatePollQuestionDraft,
+  type AnswerValue,
   type PollAttempt,
   type PollParticipantType,
   type PollQuestionDraft,
@@ -59,15 +67,6 @@ type PollViewer = {
   isRegistered?: boolean;
   responseUserId?: string | null;
   sub?: string | null;
-};
-
-type PollSummaryEntry = {
-  optionSelectionCounts: number[];
-  options: string[];
-  prompt: string;
-  questionId: string;
-  topic: string;
-  totalResponses: number;
 };
 
 const POLL_STORE_MODE = process.env.TRAPIT_POLL_STORE_MODE?.trim().toLowerCase() ?? "file";
@@ -285,32 +284,13 @@ function buildPollSummary(
     (viewer?.sub && poll.createdBy && viewer.sub === poll.createdBy)
     || (viewer?.identifier && poll.creatorIdentifier && identifiersMatch(poll.creatorIdentifier, viewer.identifier)),
   );
-  const isRecurringResultPublished = !poll.seriesId || poll.status === "completed";
-  const canViewResults = isRecurringResultPublished
-    && (isCreator || Boolean(viewer?.isRegistered && hasSubmitted));
-  const summary: PollSummaryEntry[] = questions.map((question) => ({
-    optionSelectionCounts: question.options.map(
-      (_, optionIndex) => attempts.filter((attempt) => attempt.answers[question.id] === optionIndex).length,
-    ),
-    options: question.options,
-    prompt: question.prompt,
-    questionId: question.id,
-    topic: question.topic,
-    totalResponses: attempts.length,
-  }));
 
-  return {
-    canViewResults,
-    hasSubmitted,
-    poll,
-    questions,
-    summary: canViewResults ? summary : [],
-    totalResponses: canViewResults ? attempts.length : null,
-  };
+  return buildPollView({ attempts, hasSubmitted, isCreator, isRegistered: Boolean(viewer?.isRegistered), poll, questions });
 }
 
 export async function listPollQuestionsFromBackend(actorId: string | null = null) {
-  const questions = sortPollQuestions(await scanAllItems<PersistentPollQuestion>(getPollTables().questions));
+  const questions = sortPollQuestions(await scanAllItems<PersistentPollQuestion>(getPollTables().questions))
+    .filter((question) => !question.retiredAt);
 
   if (!actorId) {
     return questions;
@@ -373,12 +353,49 @@ export async function updatePollQuestionInBackend(
     throw new Error(validationError);
   }
 
+  if (hasOpenPollReport(question)) {
+    const polls = await scanAllItems<ScheduledPoll>(getPollTables().scheduledPolls);
+    const { replacement, retired, updatedPolls } = replaceReportedPollQuestion(question, normalizedDraft, polls);
+    await getDocumentClient().send(new TransactWriteCommand({
+      TransactItems: [
+        { Put: { Item: replacement, TableName: getPollTables().questions } },
+        { Put: { Item: retired, TableName: getPollTables().questions } },
+        ...updatedPolls.map((poll) => ({ Put: { Item: poll, TableName: getPollTables().scheduledPolls } })),
+      ],
+    }));
+
+    return listPollQuestionsFromBackend(actorId);
+  }
+
   await getDocumentClient().send(new PutCommand({
     Item: {
       ...question,
       ...normalizedDraft,
       updatedAt: new Date().toISOString(),
     },
+    TableName: getPollTables().questions,
+  }));
+
+  return listPollQuestionsFromBackend(actorId);
+}
+
+export async function mutatePollQuestionInBackend(
+  questionId: string,
+  actorId: string | null,
+  change: (question: PersistentPollQuestion) => PersistentPollQuestion,
+) {
+  const [question] = await getPollQuestionsByIds([questionId]);
+
+  if (!question) {
+    throw new Error("Poll question not found.");
+  }
+
+  if (actorId && question.createdBy !== actorId) {
+    throw new Error("You can only manage poll questions you created.");
+  }
+
+  await getDocumentClient().send(new PutCommand({
+    Item: change(question),
     TableName: getPollTables().questions,
   }));
 
@@ -466,6 +483,8 @@ export async function createScheduledPollInBackend(input: CreateScheduledPollInp
       throw new Error("You can only manage poll questions you created.");
     }
   }
+
+  assertPollQuestionsSchedulable(questions);
 
   const participantGroupIds = dedupe(input.participantGroupIds);
 
@@ -572,6 +591,11 @@ async function loadOwnedPollForLifecycle(pollId: string, actorId: string | null)
 export async function startScheduledPollInBackend(input: { actorId: string | null; pollId: string }) {
   const { poll } = await loadOwnedPollForLifecycle(input.pollId, input.actorId);
   const update = buildPollStartUpdate(poll);
+  const questions = await getPollQuestionsByIds(poll.questionIds);
+
+  if (questions.length && !getAnswerablePollQuestions(poll, questions).length) {
+    throw new Error("Every question in this poll has an open report. Resolve it in the Question Pool first.");
+  }
 
   await getDocumentClient().send(new PutCommand({
     Item: { ...poll, ...update, status: "live", updatedAt: new Date().toISOString() },
@@ -627,6 +651,8 @@ export async function updateScheduledPollInBackend(input: UpdateScheduledPollInp
       throw new Error("You can only manage poll questions you created.");
     }
   }
+
+  assertPollQuestionsSchedulable(questions);
 
   const participantGroupIds = dedupe(input.participantGroupIds);
 
@@ -805,7 +831,7 @@ export async function getPollByIdFromBackend(pollId: string, viewer?: PollViewer
 }
 
 export async function recordPollAttemptInBackend(input: {
-  answers: Record<string, number | undefined>;
+  answers: Record<string, AnswerValue | undefined>;
   completedAt: string;
   participantName?: string;
   shareCode: string;
@@ -842,16 +868,8 @@ export async function recordPollAttemptInBackend(input: {
 
   const participantName = input.participantName?.trim() || undefined;
 
-  for (const question of questions) {
-    const answer = input.answers[question.id];
-
-    if (typeof answer !== "number" || answer < 0 || answer >= question.options.length) {
-      throw new Error("Answer every poll question before submitting.");
-    }
-  }
-
   const attempt: PollAttempt = {
-    answers: input.answers,
+    answers: collectPollAnswers(poll, questions, input.answers),
     completedAt: input.completedAt,
     id: createEntityId("poll-attempt"),
     participantName,
@@ -878,7 +896,7 @@ export async function recordPollAttemptInBackend(input: {
 }
 
 export async function recordRegisteredPollAttemptInBackend(input: {
-  answers: Record<string, number | undefined>;
+  answers: Record<string, AnswerValue | undefined>;
   completedAt: string;
   participantName?: string;
   pollId: string;
@@ -919,16 +937,8 @@ export async function recordRegisteredPollAttemptInBackend(input: {
 
   const participantName = input.participantName?.trim() || undefined;
 
-  for (const question of questions) {
-    const answer = input.answers[question.id];
-
-    if (typeof answer !== "number" || answer < 0 || answer >= question.options.length) {
-      throw new Error("Answer every poll question before submitting.");
-    }
-  }
-
   const attempt: PollAttempt = {
-    answers: input.answers,
+    answers: collectPollAnswers(poll, questions, input.answers),
     completedAt: input.completedAt,
     id: createEntityId("poll-attempt"),
     participantName,
@@ -967,18 +977,12 @@ export async function listCompletedPollSeriesResultsFromBackend(seriesId: string
     .sort((left, right) => (left.recurrenceCycleIndex ?? 0) - (right.recurrenceCycleIndex ?? 0))
     .map((poll) => {
       const pollAttempts = attempts.filter((attempt) => attempt.pollId === poll.id);
-      const summary = poll.questionIds
-        .map((questionId) => questionMap.get(questionId))
-        .filter((question): question is PersistentPollQuestion => Boolean(question))
-        .map((question) => ({
-          optionSelectionCounts: question.options.map((_, optionIndex) =>
-            pollAttempts.filter((attempt) => attempt.answers[question.id] === optionIndex).length),
-          options: question.options,
-          prompt: question.prompt,
-          questionId: question.id,
-          topic: question.topic,
-          totalResponses: pollAttempts.length,
-        }));
+      const summary = summarizePollQuestions(
+        poll.questionIds
+          .map((questionId) => questionMap.get(questionId))
+          .filter((question): question is PersistentPollQuestion => Boolean(question)),
+        pollAttempts,
+      );
 
       return {
         endsAt: poll.endsAt,

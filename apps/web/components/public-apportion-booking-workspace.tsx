@@ -1,12 +1,15 @@
 "use client";
 
-import { ChevronLeft, ChevronRight, LoaderCircle, Search, Send, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, LoaderCircle, Pencil, Search, Send, X } from "lucide-react";
+import type { NormalUserCategory } from "@trapit/auth";
+import dynamic from "next/dynamic";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { findNextApportionRecurringDate, matchApportionIdentity, participantIdentifiersMatch, planApportionDates, resolveApportionDailySchedule, resolveApportionLocationForDate } from "@trapit/testing";
 
 import { formatShortDateTimeIst } from "../lib/date-format";
 import { formatPhoneNumberForDisplay } from "../lib/privacy";
+import { ApportionBusinessSearch } from "./apportion-business-search";
 import { ApportionCancellationDialog } from "./apportion-cancellation-dialog";
 import { markNotificationPromptOpportunity } from "./browser-push-prompt";
 import { MyAppointmentsDrawer } from "./my-appointments-drawer";
@@ -14,6 +17,13 @@ import { MyAppointmentsDrawer } from "./my-appointments-drawer";
 const WEEKDAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 const WEEKDAY_SHORT_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const WEEKDAY_KEYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+const SLOTS_PER_PAGE = 6;
+
+// Loaded only when opened, so the Bookings page stays light.
+const BusinessPanel = dynamic(
+  () => import("./admin-question-workspace").then((module) => module.AdminQuestionWorkspace),
+  { loading: () => <p className="muted-text" role="status">Opening Business Panel…</p>, ssr: false },
+);
 const IST_OFFSET_MINUTES = 5 * 60 + 30;
 
 type OwnerServiceAppointment = {
@@ -45,6 +55,7 @@ type BookingPayload = {
   viewerIdentifier: string;
   canInvite: boolean;
   canManageHolds?: boolean;
+  canOpenBusinessPanel?: boolean;
   isOwnBusinessViewer?: boolean;
   businessCreatedAt?: string;
   ownerServiceAppointments?: OwnerServiceAppointment[];
@@ -524,9 +535,17 @@ function createCalendarCells(startDate: Date, endDate: Date): CalendarCell[] {
 
 type PublicApportionBookingWorkspaceProps = {
   shareCode: string;
+  initialAppointmentId?: string;
+  initialOpen?: "appointments" | "business" | "search";
   initialServiceId?: string;
   initialOwnerIdentifier?: string;
   initialLocationId?: string;
+  viewer?: {
+    category: NormalUserCategory | null;
+    identifier: string | null;
+    isSuperAdmin: boolean;
+    role: "admin" | "user";
+  };
 };
 
 type BookableSlot = {
@@ -538,7 +557,7 @@ type BookableSlot = {
   startsAt: string;
 };
 
-export function PublicApportionBookingWorkspace({ shareCode, initialServiceId, initialOwnerIdentifier, initialLocationId }: PublicApportionBookingWorkspaceProps) {
+export function PublicApportionBookingWorkspace({ shareCode, initialAppointmentId, initialOpen, initialServiceId, initialOwnerIdentifier, initialLocationId, viewer }: PublicApportionBookingWorkspaceProps) {
   const [clock, setClock] = useState(() => Date.now());
   const [recurringDuration, setRecurringDuration] = useState(1);
   useEffect(() => {
@@ -577,7 +596,10 @@ export function PublicApportionBookingWorkspace({ shareCode, initialServiceId, i
   const [selectedLocationId, setSelectedLocationId] = useState("");
   const [onceSlotIso, setSelectedSlotIso] = useState<string | null>(null);
   const [recurringTime, setRecurringTime] = useState<{ dayOffset: number; minutes: number } | null>(null);
-  const [slotPage, setSlotPage] = useState(0);
+  // The page resets whenever the date, address or service changes, because the key no longer matches.
+  const [slotPageState, setSlotPageState] = useState({ key: "", page: 0 });
+  const [isBusinessPanelOpen, setIsBusinessPanelOpen] = useState(false);
+  const [isBusinessSearchOpen, setIsBusinessSearchOpen] = useState(false);
   const [weekOffset, setWeekOffset] = useState(0);
   const [threadAppointmentId, setThreadAppointmentId] = useState<string | null>(null);
   const [threadMessages, setThreadMessages] = useState<OwnerServiceAppointment["messages"] | null>(null);
@@ -587,6 +609,13 @@ export function PublicApportionBookingWorkspace({ shareCode, initialServiceId, i
   const [updatingAppointmentId, setUpdatingAppointmentId] = useState<string | null>(null);
   const [cancellationAppointment, setCancellationAppointment] = useState<OwnerServiceAppointment | null>(null);
   const [isMyAppointmentsOpen, setIsMyAppointmentsOpen] = useState(false);
+  const [focusAppointmentId, setFocusAppointmentId] = useState(initialAppointmentId);
+  useEffect(() => {
+    // Opened after mount because the drawers render into document.body.
+    if (initialOpen === "appointments") setIsMyAppointmentsOpen(true);
+    if (initialOpen === "business") setIsBusinessPanelOpen(true);
+    if (initialOpen === "search") setIsBusinessSearchOpen(true);
+  }, [initialOpen]);
   const [ownerBookedOnly, setOwnerBookedOnly] = useState(false);
   const normalizedTargetPhone = targetPhone.trim().replace(/[\s()-]/g, "");
   const lookupContext = JSON.stringify([shareCode, selectedOwnerIdentifier, selectedServiceId, normalizedTargetPhone]);
@@ -706,7 +735,6 @@ export function PublicApportionBookingWorkspace({ shareCode, initialServiceId, i
       setSelectedLocationId(requestedLocation?.id ?? previousLocation?.id ?? nextPayload.business.locations[0]?.id ?? "");
       setSelectedSlotIso(null);
       setRecurringTime(null);
-      setSlotPage(0);
       setCarouselIndex(0);
       setFailedPromotionalImages([]);
       setWeekOffset(0);
@@ -819,7 +847,6 @@ export function PublicApportionBookingWorkspace({ shareCode, initialServiceId, i
       && (counts[slot.startsAt] ?? 0) < payload.business.appointmentsPerSlot);
     if (!firstAvailable) {
       setSelectedSlotIso(null);
-      setSlotPage(0);
       return;
     }
     if (!selectedSlotIso || !buildSlotStartsForDate({
@@ -926,8 +953,8 @@ export function PublicApportionBookingWorkspace({ shareCode, initialServiceId, i
         : "Appointment booked.";
 
       const ticketUrl = bookingPayload.invitation
-        ? `/user?tab=apportion&invitationId=${encodeURIComponent(bookingPayload.invitation.id)}`
-        : bookingPayload.appointment ? `/user?tab=apportion&appointmentId=${encodeURIComponent(bookingPayload.appointment.id)}` : "/user?tab=apportion";
+        ? `/apportion?invitationId=${encodeURIComponent(bookingPayload.invitation.id)}`
+        : bookingPayload.appointment ? `/apportion?appointmentId=${encodeURIComponent(bookingPayload.appointment.id)}` : "/apportion";
       setFeedback(bookingPayload.caution ? `${successLabel} ${bookingPayload.caution}` : successLabel);
       setTicketUrl(ticketUrl);
       markNotificationPromptOpportunity();
@@ -1352,9 +1379,34 @@ export function PublicApportionBookingWorkspace({ shareCode, initialServiceId, i
     }
   }
 
+  const ownerCardsShown = ownerSlotCards.filter((card) => !ownerBookedOnly || card.kind === "booked");
+  const slotTimes = (isOwnBusinessViewer ? ownerCardsShown : visibleSlots).map((slot) => slot.startsAt);
+  const slotPageKey = [selectedDateKey, selectedLocationId, selectedServiceId, selectedOwnerIdentifier, ownerBookedOnly].join("|");
+  const slotPageCount = Math.max(1, Math.ceil(slotTimes.length / SLOTS_PER_PAGE));
+  // Open on the page holding the next slot still to come.
+  const nextSlotIndex = Math.max(0, slotTimes.findIndex((startsAt) => Date.parse(startsAt) > clock));
+  const slotPage = Math.min(slotPageState.key === slotPageKey ? slotPageState.page : Math.floor(nextSlotIndex / SLOTS_PER_PAGE), slotPageCount - 1);
+  const slotPageStart = slotPage * SLOTS_PER_PAGE;
+  const slotPager = slotPageCount > 1 ? (
+    <div className="apportion-slot-pager">
+      <button className="button-secondary small-button" disabled={slotPage === 0} type="button" onClick={() => setSlotPageState({ key: slotPageKey, page: slotPage - 1 })}>
+        <ChevronLeft aria-hidden="true" size={16} />Previous
+      </button>
+      <span className="muted-text" role="status">{slotPage + 1} of {slotPageCount}</span>
+      <button className="button-secondary small-button" disabled={slotPage >= slotPageCount - 1} type="button" onClick={() => setSlotPageState({ key: slotPageKey, page: slotPage + 1 })}>
+        Next<ChevronRight aria-hidden="true" size={16} />
+      </button>
+    </div>
+  ) : null;
+
   return (
     <div className="workspace-card-stack">
       <section className="workspace-card apportion-booking-hero">
+        {payload.canOpenBusinessPanel ? (
+          <button aria-label="Business Panel" className="button-secondary small-button icon-button apportion-panel-button" title="Business Panel" type="button" onClick={() => setIsBusinessPanelOpen(true)}>
+            <Pencil aria-hidden="true" size={18} />
+          </button>
+        ) : null}
         <div className="apportion-booking-hero-row">
           <div className="apportion-business-image-slot left-slot">
             {profileImageDataUrl ? (
@@ -1491,7 +1543,6 @@ export function PublicApportionBookingWorkspace({ shareCode, initialServiceId, i
                     setRecurrenceMode(mode);
                     setRecurringTime(null);
                     setSelectedSlotIso(null);
-                    setSlotPage(0);
                     setRecurringWeekdayKeys([getWeekdayKeyForDateKey(onceDateKey || todayKey)]);
                     setRecurringMonthDays([createDateFromKey(onceDateKey || todayKey).getDate()]);
                     setFeedback(null);
@@ -1502,9 +1553,9 @@ export function PublicApportionBookingWorkspace({ shareCode, initialServiceId, i
                   <div className="apportion-recurrence-grid is-duration" role="group" aria-label="Duration">{[1, 2, 3, 4, 5, 6].map((count) => <button className="apportion-recurrence-choice" aria-pressed={recurringDuration === count} key={count} type="button" onClick={() => setRecurringDuration(count)}>{count}{recurrenceMode === "weekly" ? "W" : "M"}</button>)}</div>
                   <div className={`apportion-repeat-days${recurrenceMode === "monthly" ? " is-monthly" : ""}`} role="group" aria-label={recurrenceMode === "weekly" ? "Recurring weekdays" : "Recurring month dates"}>
                     {recurrenceMode === "weekly" ? WEEKDAY_KEYS.map((day) => (
-                      <button aria-pressed={effectiveRecurringWeekdays.includes(day)} className="apportion-recurrence-choice" disabled={!recurringWorkingWeekdays.includes(day)} key={day} type="button" onClick={() => { setSlotPage(0); setRecurringWeekdayKeys((days) => days.includes(day) ? days.filter((entry) => entry !== day) : [...days, day]); }}>{day}</button>
+                      <button aria-pressed={effectiveRecurringWeekdays.includes(day)} className="apportion-recurrence-choice" disabled={!recurringWorkingWeekdays.includes(day)} key={day} type="button" onClick={() => setRecurringWeekdayKeys((days) => days.includes(day) ? days.filter((entry) => entry !== day) : [...days, day])}>{day}</button>
                     )) : Array.from({ length: 31 }, (_, index) => index + 1).map((day) => (
-                      <button aria-pressed={recurringMonthDays.includes(day)} className="apportion-recurrence-choice" key={day} type="button" onClick={() => { setSlotPage(0); setRecurringMonthDays((days) => days.includes(day) ? days.filter((entry) => entry !== day) : [...days, day]); }}>{day}</button>
+                      <button aria-pressed={recurringMonthDays.includes(day)} className="apportion-recurrence-choice" key={day} type="button" onClick={() => setRecurringMonthDays((days) => days.includes(day) ? days.filter((entry) => entry !== day) : [...days, day])}>{day}</button>
                     ))}
                   </div>
                   <p className="muted-text" role="status">{recurrenceStart ? `Starts ${recurrenceStart} · ` : ""}{plannedDateKeys.length} appointments</p>
@@ -1514,6 +1565,11 @@ export function PublicApportionBookingWorkspace({ shareCode, initialServiceId, i
                 </> : null}
               </div>
             ) : null}
+            <div className="apportion-search-row">
+              <button className="button-secondary" type="button" onClick={() => setIsBusinessSearchOpen(true)}>
+                <Search aria-hidden="true" size={18} />Search
+              </button>
+            </div>
             <div className="field apportion-location-selector">
               <label>Business address</label>
               <div className="apportion-location-cards">
@@ -1537,7 +1593,6 @@ export function PublicApportionBookingWorkspace({ shareCode, initialServiceId, i
                         setSelectedServiceId(context.serviceId);
                         setSelectedSlotIso(null);
                         setRecurringTime(null);
-                        setSlotPage(0);
                         setWeekOffset(0);
                         setFeedback(null);
                         if (context.ownerIdentifier !== selectedOwnerIdentifier || context.serviceId !== selectedServiceId) {
@@ -1552,13 +1607,10 @@ export function PublicApportionBookingWorkspace({ shareCode, initialServiceId, i
                 })}
               </div>
               {(() => {
-                const customLink = selectedAddressOption?.location.locationLink?.trim() ?? "";
-                const address = selectedAddressOption?.location.address?.trim() ?? "";
-                const mapsHref = /^https?:\/\//i.test(customLink)
-                  ? customLink
-                  : address ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(address)}` : "";
+                // Only a link the business entered; no guess from the typed address.
+                const mapsHref = selectedAddressOption?.location.locationLink?.trim() ?? "";
 
-                return mapsHref ? <a className="apportion-maps-link" href={mapsHref} rel="noreferrer" target="_blank">Open in Google Maps</a> : null;
+                return /^https?:\/\//i.test(mapsHref) ? <a className="apportion-maps-link" href={mapsHref} rel="noreferrer" target="_blank">Open in Google Maps</a> : null;
               })()}
             </div>
 
@@ -1717,7 +1769,7 @@ export function PublicApportionBookingWorkspace({ shareCode, initialServiceId, i
                 ) : null}
                 {ownerSlotCards.length ? (
                   <div className="apportion-slot-grid is-single-column-scroll is-six-owner-rows" role="group" aria-label="Appointment slots">
-                    {ownerSlotCards.filter((card) => !ownerBookedOnly || card.kind === "booked").map((card) => {
+                    {ownerCardsShown.slice(slotPageStart, slotPageStart + SLOTS_PER_PAGE).map((card) => {
                       if (card.kind === "booked") {
                         const { appointment, isPastRecord, slotLabel } = card;
                         const formattedPhone = formatPhoneNumberForDisplay(
@@ -1851,6 +1903,7 @@ export function PublicApportionBookingWorkspace({ shareCode, initialServiceId, i
                 ) : (
                   <p className="muted-text apportion-queue-warning">No slots configured for this date.</p>
                 )}
+                {slotPager}
               </div>
             ) : payload.business.justAddToList ? (
               <div className="field">
@@ -1863,7 +1916,7 @@ export function PublicApportionBookingWorkspace({ shareCode, initialServiceId, i
                 <label htmlFor="apportion-appointment-time">Appointment time</label>
                 {visibleSlots.length ? (
                   <div className="apportion-slot-grid is-single-column-scroll is-six-rows" role="group" aria-label="Available appointment times">
-                    {visibleSlots.map((slot) => (
+                    {visibleSlots.slice(slotPageStart, slotPageStart + SLOTS_PER_PAGE).map((slot) => (
                       <div className="apportion-slot-chip-wrap" key={slot.startsAt} style={{ position: "relative" }}>
                         <button
                           aria-pressed={selectedSlotIso === slot.startsAt && !slot.isHeld}
@@ -1898,6 +1951,7 @@ export function PublicApportionBookingWorkspace({ shareCode, initialServiceId, i
                     ))}
                   </div>
                 ) : <p className="muted-text apportion-queue-warning">No availability for this date.</p>}
+                {slotPager}
               </div>
             )}
             <div className="field">
@@ -1917,10 +1971,8 @@ export function PublicApportionBookingWorkspace({ shareCode, initialServiceId, i
               <button className="button" disabled={isPastSelectedDate || isBooking || isLookingUp || (isTargeted && !targetIsVerified) || !selectedLocation || !selectedDateKey || (!payload.business.justAddToList && !selectedSlot) || (payload.business.justAddToList && !queueEstimate) || (recurringAllowed && recurrenceMode !== "none" && (!!recurrenceError || !plannedDateKeys.length))} type="button" onClick={() => void handleBookAppointment()}>
                 {isBooking ? <LoaderCircle aria-hidden="true" className="apportion-spinner" size={18} /> : isTargeted ? <Send aria-hidden="true" size={18} /> : null}{isBooking ? isTargeted ? "Sending..." : "Booking..." : "Book"}
               </button>
-              <a className="button-secondary" href="/user?tab=apportion&open=search">Search</a>
-              <a className="button-secondary" href="/user?tab=apportion&open=business">Business Panel</a>
               <button className="button-secondary" type="button" onClick={() => setIsMyAppointmentsOpen(true)}>My Appointments</button>
-              <a className="button-secondary" href="/user?tab=apportion">My Dashboard</a>
+              <a className="button-secondary" href="/user">My Dashboard</a>
             </div>
             <p className="muted-text">Booking user: {payload.viewerName}</p>
             </div>
@@ -1928,7 +1980,18 @@ export function PublicApportionBookingWorkspace({ shareCode, initialServiceId, i
         </div>
       </section>
 
-      {isMyAppointmentsOpen ? <MyAppointmentsDrawer onClose={() => setIsMyAppointmentsOpen(false)} /> : null}
+      {isMyAppointmentsOpen ? <MyAppointmentsDrawer initialThreadId={focusAppointmentId} onClose={() => { setIsMyAppointmentsOpen(false); setFocusAppointmentId(undefined); }} /> : null}
+      {isBusinessSearchOpen ? <ApportionBusinessSearch businesses={[]} onClose={() => setIsBusinessSearchOpen(false)} /> : null}
+      {isBusinessPanelOpen && viewer ? (
+        <BusinessPanel
+          businessPanelOnly={{ onClose: () => { setIsBusinessPanelOpen(false); void loadBookingPage(); } }}
+          currentActorRole={viewer.role}
+          currentAdminIdentifier={viewer.identifier}
+          currentUserCategory={viewer.category}
+          isSuperAdmin={viewer.isSuperAdmin}
+          previousSignInAt={null}
+        />
+      ) : null}
 
       {cancellationAppointment ? (
         <ApportionCancellationDialog

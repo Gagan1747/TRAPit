@@ -33,6 +33,21 @@ export function getBookingImageUrls(branding: WorkspaceBranding, shareCode: stri
   };
 }
 
+// Lists carry cacheable image links instead of repeating every embedded image on each load.
+export function withBusinessImageUrls<T extends {
+  appointmentShareCode: string;
+  imageDataUrl: string | null;
+  profileImageDataUrl: string | null;
+}>(businesses: T[]) {
+  return businesses.map((business) => {
+    const { imageDataUrl, profileImageDataUrl } = getBookingImageUrls({
+      imageDataUrl: business.imageDataUrl,
+      profileImageDataUrl: business.profileImageDataUrl,
+    } as WorkspaceBranding, business.appointmentShareCode);
+    return { ...business, imageDataUrl, profileImageDataUrl };
+  });
+}
+
 export function getBookingImageResponse(request: Request, branding: WorkspaceBranding) {
   const query = new URL(request.url).searchParams;
   const kind = query.get("image");

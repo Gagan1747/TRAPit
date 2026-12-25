@@ -29,6 +29,26 @@ export function parseDashboardTab(value: string | null | undefined): DashboardTa
   return value === "apportion" || value === "groups" || value === "poll" || value === "test" ? value : null;
 }
 
+// Test is the landing tab; appointment links (notifications, Bookings page) still open Apportion.
+export function resolveInitialDashboardTab(params: { appointmentId?: string; open?: string; tab?: string } | undefined): DashboardTab {
+  return parseDashboardTab(params?.tab) ?? (params?.appointmentId || params?.open ? "apportion" : "test");
+}
+
+/** Apportion lives on the Bookings page, so dashboard links for it (including stored notifications) move there. */
+export function resolveApportionRedirect(params: { appointmentId?: string; invitationId?: string; open?: string; section?: string; tab?: string } | undefined) {
+  if (resolveInitialDashboardTab(params) !== "apportion" && params?.section !== "apportion") {
+    return null;
+  }
+
+  const query = new URLSearchParams();
+  for (const key of ["appointmentId", "invitationId", "open"] as const) {
+    const value = params?.[key];
+    if (value) query.set(key, value);
+  }
+
+  return query.size ? `/apportion?${query}` : "/apportion";
+}
+
 export function resolveTestLinkDestination(input: {
   code: string;
   hasAttempt: boolean;
@@ -71,6 +91,6 @@ export function resolvePollLinkDestination(input: {
 
 export function resolveGroupLinkDestination(input: { code: string; isGroupMember: boolean }) {
   return input.isGroupMember
-    ? buildDashboardTabPath("groups")
+    ? buildDashboardTabPath("test")
     : buildJoinModalPath({ code: input.code, kind: "group" });
 }

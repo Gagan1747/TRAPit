@@ -13,6 +13,7 @@ import { redirect } from "next/navigation";
 import { getSafeAuthReturnPath } from "./auth-return-path";
 import { getWebAuthSetupMessage, isWebAuthConfigured } from "./auth-config";
 import { verifyWebTokens, type CognitoTokens } from "./cognito";
+import { SESSION_USER_HEADER } from "./session-sync";
 import { getSignInActivity, recordSignInActivity } from "./sign-in-activity-store";
 import { resolveAssignedCategoryForSession } from "./user-category-store";
 
@@ -154,8 +155,15 @@ export async function getWebSession(request?: Request): Promise<AuthSession | nu
     return null;
   }
 
+  // A tab rendered for one account must not act for another that has since signed in on this browser.
+  const expectedUser = (request?.headers ?? headers()).get(SESSION_USER_HEADER);
+
   try {
     const session = await verifyWebTokens({ accessToken, idToken });
+
+    if (expectedUser && session.sub !== expectedUser) {
+      return null;
+    }
 
     return {
       ...session,

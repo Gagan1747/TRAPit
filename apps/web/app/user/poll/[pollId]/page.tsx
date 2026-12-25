@@ -1,4 +1,5 @@
 import { UserPollWorkspace } from "../../../../components/public-poll-workspace";
+import { SessionGuard } from "../../../../components/session-guard";
 import { requireWebSession } from "../../../../lib/session";
 
 export default async function UserPollPage({
@@ -6,7 +7,12 @@ export default async function UserPollPage({
 }: {
   params: { pollId: string };
 }) {
-  await requireWebSession(["user", "admin"]);
+  const session = await requireWebSession(["user", "admin"]);
 
-  return <UserPollWorkspace pollId={params.pollId} />;
+  return (
+    <>
+      <SessionGuard userId={session.sub} />
+      <UserPollWorkspace pollId={params.pollId} />
+    </>
+  );
 }

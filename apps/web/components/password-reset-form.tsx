@@ -8,6 +8,8 @@ import {
   getPublicWebAuthSetupMessage,
   isPublicWebAuthConfigured,
 } from "../lib/public-auth-config";
+import { OTP_COOLDOWN_SECONDS } from "../lib/otp-cooldown";
+import { useCountdown } from "../lib/use-countdown";
 
 export function PasswordResetForm() {
   const router = useRouter();
@@ -21,6 +23,7 @@ export function PasswordResetForm() {
   const [phoneNumber, setPhoneNumber] = useState("");
   const authConfigured = isPublicWebAuthConfigured();
   const combinedPhoneNumber = combinePhoneNumber(countryCode, phoneNumber);
+  const { secondsLeft: otpWaitSeconds, start: startOtpWait } = useCountdown();
 
   function handlePhoneNumberChange(nextPhoneNumber: string) {
     const sanitizedPhoneNumber = sanitizeNationalPhoneInput(nextPhoneNumber);
@@ -78,13 +81,19 @@ export function PasswordResetForm() {
       const payload = (await response.json()) as {
         deliveryDestination?: string | null;
         error?: string;
+        retryAfterSeconds?: number;
       };
 
       if (!response.ok) {
+        if (payload.retryAfterSeconds) {
+          setIsCodeSent(true);
+          startOtpWait(payload.retryAfterSeconds);
+        }
         throw new Error(payload.error ?? "Password reset request failed.");
       }
 
       setIsCodeSent(true);
+      startOtpWait(OTP_COOLDOWN_SECONDS);
     } catch (error) {
       setErrorMessage(
         error instanceof Error ? error.message : "Password reset request failed.",
@@ -210,9 +219,19 @@ export function PasswordResetForm() {
       {errorMessage ? <p className="muted-text">{errorMessage}</p> : null}
 
       {isCodeSent ? (
-        <button className="button" disabled={isPending || !authConfigured} type="submit">
-          {isPending ? "Working..." : "Update password"}
-        </button>
+        <>
+          <button className="button" disabled={isPending || !authConfigured} type="submit">
+            {isPending ? "Working..." : "Update password"}
+          </button>
+          <button
+            className="button-secondary"
+            disabled={isPending || !authConfigured || otpWaitSeconds > 0}
+            type="button"
+            onClick={handleRequestCode}
+          >
+            {otpWaitSeconds > 0 ? `Resend OTP in ${otpWaitSeconds}s` : "Resend OTP"}
+          </button>
+        </>
       ) : (
         <button
           className="button"

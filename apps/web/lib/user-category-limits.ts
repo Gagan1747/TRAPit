@@ -34,14 +34,16 @@ export function assertCanAddQuestionsToPools(
   void poolQuestionCountsAfterSave;
 }
 
-export function assertCanCreateGroup(category: NormalUserCategory) {
+export function assertCanCreateGroup(category: NormalUserCategory, createdGroupCount: number) {
   const definition = getNormalUserCategoryDefinition(category);
 
-  if (!definition.group.create) {
+  if (!definition.group.create || createdGroupCount >= definition.group.maxCreatedGroups) {
     throwLimitExceeded(
       "Group - Create",
       category,
-      getUpgradeTargetCategory(category, (candidateDefinition) => candidateDefinition.group.create) ?? getNextNormalUserCategory(category),
+      getUpgradeTargetCategory(category, (candidateDefinition) =>
+        candidateDefinition.group.create && candidateDefinition.group.maxCreatedGroups > createdGroupCount,
+      ) ?? getNextNormalUserCategory(category),
     );
   }
 }
@@ -54,26 +56,6 @@ export function assertCanManageGroup(category: NormalUserCategory) {
       "Group - Manage",
       category,
       getUpgradeTargetCategory(category, (candidateDefinition) => candidateDefinition.group.manage) ?? getNextNormalUserCategory(category),
-    );
-  }
-}
-
-export function getGroupPaymentLimitForCategory(category: NormalUserCategory): number {
-  return getNormalUserCategoryDefinition(category).group.maxPaymentEnabledGroups;
-}
-
-export function assertCanEnableGroupPayment(category: NormalUserCategory, currentPaymentEnabledGroupCount: number) {
-  const definition = getNormalUserCategoryDefinition(category);
-  const limit = definition.group.maxPaymentEnabledGroups;
-
-  if (limit <= 0 || currentPaymentEnabledGroupCount >= limit) {
-    throwLimitExceeded(
-      "Group - Groups with payment options",
-      category,
-      getUpgradeTargetCategory(
-        category,
-        (candidateDefinition) => candidateDefinition.group.maxPaymentEnabledGroups > limit,
-      ) ?? getNextNormalUserCategory(category),
     );
   }
 }

@@ -1654,6 +1654,42 @@ main {
   margin: 0;
 }
 
+.apportion-panel-button {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+}
+
+.apportion-booking-hero {
+  position: relative;
+}
+
+.apportion-search-row,
+.apportion-booking-form .apportion-slot-pager {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.apportion-booking-form .apportion-slot-pager {
+  justify-content: center;
+  margin-top: 8px;
+}
+
+.apportion-invite-mark {
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  font-size: 0.7rem;
+  font-style: italic;
+  font-weight: 700;
+  text-decoration: none;
+}
+
 .apportion-slot-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2032,6 +2068,24 @@ main {
 
 .apportion-section-actions .button-secondary {
   flex: 0 0 auto;
+}
+
+.session-ended-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100000;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: #f3f7fd;
+}
+
+.session-ended-card {
+  display: grid;
+  gap: 12px;
+  max-width: 420px;
+  padding: 28px;
+  text-align: center;
 }
 
 .apportion-modal-overlay {
@@ -2523,6 +2577,13 @@ main {
 .assessment-log-table td:first-child {
   width: 54px;
   text-align: center;
+}
+
+.test-status-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }
 
 .assessment-log-detail {
@@ -4092,6 +4153,74 @@ input[type="time"]::-webkit-calendar-picker-indicator {
   width: 100%;
 }
 
+.workspace-result-table-wrap .poll-log-table {
+  min-width: 0;
+  table-layout: fixed;
+  width: 100%;
+}
+
+.poll-log-table th,
+.poll-log-table td {
+  overflow-wrap: break-word;
+}
+
+.poll-log-table .small-button {
+  white-space: nowrap;
+}
+
+.poll-log-table th:first-child,
+.poll-log-table td:first-child {
+  width: 48px;
+}
+
+.poll-log-table th:last-child,
+.poll-log-table td:last-child {
+  min-width: 0;
+  width: 26%;
+}
+
+.poll-log-table .assessment-log-detail.small-button {
+  width: fit-content;
+}
+
+@media (max-width: 640px) {
+  .poll-log-table {
+    font-size: 0.8rem;
+  }
+
+  .workspace-result-table-wrap .poll-log-table th,
+  .workspace-result-table-wrap .poll-log-table td {
+    padding: 8px 3px;
+  }
+
+  .workspace-result-table-wrap .poll-log-table th {
+    font-size: 0.68rem;
+    letter-spacing: 0;
+    text-transform: none;
+  }
+
+  .poll-log-table .small-button {
+    font-size: 0.72rem;
+    min-height: 30px;
+    padding: 4px 8px;
+  }
+
+  .poll-log-table .status-chip {
+    font-size: 0.72rem;
+    padding: 3px 6px;
+  }
+
+  .poll-log-table th:first-child,
+  .poll-log-table td:first-child {
+    width: 28px;
+  }
+
+  .poll-log-table th:last-child,
+  .poll-log-table td:last-child {
+    width: 24%;
+  }
+}
+
 @media (max-width: 640px) {
   .poll-result-row-head {
     flex-direction: column;
@@ -4312,6 +4441,53 @@ button:disabled {
   border-radius: 20px;
   border: 1px solid var(--line);
   background: rgba(255, 255, 255, 0.55);
+}
+
+.group-invite-page {
+  align-content: center;
+  justify-items: center;
+}
+
+.group-invite-card {
+  display: grid;
+  gap: 16px;
+  width: min(100%, 560px);
+  padding: 32px;
+}
+
+.group-invite-welcome {
+  margin: 0;
+  font-size: 1.15rem;
+  font-weight: 600;
+  line-height: 1.45;
+}
+
+.group-invite-details {
+  display: grid;
+  gap: 12px;
+  margin: 0;
+}
+
+.group-invite-details dt {
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.group-invite-details dd {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 600px) {
+  .group-invite-page {
+    padding: 16px;
+  }
+
+  .group-invite-card {
+    padding: 22px;
+  }
 }
 
 .leaderboard-table-wrap {
@@ -5233,56 +5409,20 @@ button:disabled {
   width: min(500px, calc(100vw - 28px));
 }
 
-.whatsapp-inbox-drawer {
-  width: min(860px, calc(100vw - 28px));
+.whatsapp-chat-drawer {
+  width: min(560px, calc(100vw - 28px));
 }
 
-.whatsapp-inbox-layout {
-  display: grid;
-  grid-template-columns: minmax(180px, 0.8fr) minmax(0, 1.6fr);
-  gap: 12px;
-  min-height: 360px;
-}
-
-.whatsapp-thread-list {
-  display: grid;
-  align-content: start;
-  gap: 6px;
-  margin: 0;
+.manage-upgrades-name-button {
   padding: 0;
-  max-height: 60vh;
-  overflow-y: auto;
-  list-style: none;
-}
-
-.whatsapp-thread-item {
-  display: grid;
-  gap: 2px;
-  width: 100%;
-  padding: 8px 10px;
-  text-align: left;
-  border: 1px solid var(--line, #d7dce5);
-  border-radius: 10px;
-  background: transparent;
+  border: 0;
+  background: none;
   color: inherit;
+  font: inherit;
+  font-weight: 700;
+  text-align: left;
+  text-decoration: underline;
   cursor: pointer;
-}
-
-.whatsapp-thread-item.is-active {
-  border-color: var(--accent-deep, #5b3fb0);
-}
-
-.whatsapp-thread-item small {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.whatsapp-thread-title {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
 }
 
 .whatsapp-unread-badge {
@@ -5299,14 +5439,6 @@ button:disabled {
   color: #fff;
   font-size: 0.75rem;
   font-weight: 800;
-  cursor: pointer;
-}
-
-.whatsapp-thread-pane {
-  display: grid;
-  grid-template-rows: minmax(0, 1fr) auto auto;
-  gap: 8px;
-  min-width: 0;
 }
 
 .whatsapp-thread-messages {
@@ -5353,12 +5485,6 @@ button:disabled {
 .whatsapp-reply-form input {
   flex: 1;
   min-width: 0;
-}
-
-@media (max-width: 640px) {
-  .whatsapp-inbox-layout {
-    grid-template-columns: minmax(0, 1fr);
-  }
 }
 
 .upgrade-modal-actions {

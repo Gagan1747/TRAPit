@@ -80,24 +80,25 @@ describe("Apportion roles and migration", () => {
     expect(resolveApportionController({ ...business, adminDelegateIdentifier: null }, unassigned)).toBe(business.ownerIdentifier);
   });
 
-  it("books only the first four active rows on downgrade and excludes disabled rows", () => {
+  it("books only the first two active rows on the Free plan and excludes disabled rows", () => {
     const services = Array.from({ length: 7 }, (_, index) => ({ ...business.services[0], id: `service-${index}`, active: index !== 1 }));
-    expect(getApportionBookableServices({ ...business, services }, "trapit-pro").map((service) => service.id)).toEqual(["service-0", "service-2", "service-3", "service-4"]);
-    expect(getApportionBookableServices({ ...business, services }, "trapit-normal")).toEqual([]);
+    expect(getApportionBookableServices({ ...business, services }, "trapit-normal").map((service) => service.id)).toEqual(["service-0", "service-2"]);
+    expect(getApportionBookableServices({ ...business, services }, "trapit-pro-max")).toHaveLength(6);
+    expect(getApportionBookableServices({ ...business, services }, "unknown")).toEqual([]);
   });
   it("allocates quotas independently and clips dual-address services after a downgrade", () => {
     const services = Array.from({ length: 8 }, (_, index) => ({ id: `s-${index}`, name: `Service ${index}`, active: true, assignedIdentifier: null, locationIds: [index < 4 ? "a" : "b"] }));
-    expect(getApportionBookableServices({ ...business, services }, "trapit-pro")).toHaveLength(8);
+    expect(getApportionBookableServices({ ...business, services }, "trapit-normal")).toHaveLength(4);
     const dual = { ...services[0], id: "dual", locationIds: ["a", "b"] };
-    expect(() => assertApportionServiceAssignment({ ...business, services }, dual, "trapit-pro")).toThrow("Upgrade");
-    expect(() => assertApportionServiceAssignment({ ...business, services }, { ...services[0], locationIds: ["a", "b"] }, "trapit-pro")).toThrow("Upgrade");
-    expect(getApportionBookableServices({ ...business, services: [...services.slice(0, 4), dual] }, "trapit-pro").at(-1)?.locationIds).toEqual(["b"]);
+    expect(() => assertApportionServiceAssignment({ ...business, services }, dual, "trapit-normal")).toThrow("Upgrade");
+    expect(() => assertApportionServiceAssignment({ ...business, services }, { ...services[0], locationIds: ["a", "b"] }, "trapit-normal")).toThrow("Upgrade");
+    expect(getApportionBookableServices({ ...business, services: [...services.slice(0, 4), dual] }, "trapit-normal").at(-1)?.locationIds).toEqual(["b"]);
   });
   it("enforces active quotas and normalized person uniqueness", () => {
-    expect(() => assertApportionServiceAssignment(business, { ...business.services[0], id: "duplicate", assignedIdentifier: "9582372662" }, "trapit-pro")).toThrow("only one service");
-    const full = { ...business, services: Array.from({ length: 4 }, (_, index) => ({ ...business.services[0], id: `service-${index}`, assignedIdentifier: null })) };
-    expect(() => assertApportionServiceAssignment(full, { ...business.services[0], id: "new", assignedIdentifier: null }, "trapit-pro")).toThrow("Upgrade");
-    expect(() => assertApportionServiceAssignment({ ...full, services: full.services.map((service) => ({ ...service, active: false })) }, { ...business.services[0], id: "new" }, "trapit-pro")).not.toThrow();
+    expect(() => assertApportionServiceAssignment(business, { ...business.services[0], id: "duplicate", assignedIdentifier: "9582372662" }, "trapit-pro-max")).toThrow("only one service");
+    const full = { ...business, services: Array.from({ length: 2 }, (_, index) => ({ ...business.services[0], id: `service-${index}`, assignedIdentifier: null })) };
+    expect(() => assertApportionServiceAssignment(full, { ...business.services[0], id: "new", assignedIdentifier: null }, "trapit-normal")).toThrow("Upgrade");
+    expect(() => assertApportionServiceAssignment({ ...full, services: full.services.map((service) => ({ ...service, active: false })) }, { ...business.services[0], id: "new" }, "trapit-normal")).not.toThrow();
   });
 
   it("counts distinct linked addresses, not services or delegation", () => {

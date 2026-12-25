@@ -36,6 +36,18 @@ async function getRegisteredActor() {
   };
 }
 
+// Only what the invite page needs; phone numbers of the creator and admins stay private.
+function toPublicInvite(invite: Awaited<ReturnType<typeof getParticipantGroupInviteByShareCode>>) {
+  const { description, id, inviteJoinMode, name, shareCode } = invite.group;
+
+  return {
+    access: invite.access,
+    creator: invite.creator,
+    group: { description, id, inviteJoinMode, name, shareCode },
+    nextTest: invite.nextTest,
+  };
+}
+
 export async function GET(
   _request: Request,
   context: { params: { shareCode: string } },
@@ -50,7 +62,7 @@ export async function GET(
 
     return NextResponse.json({
       actor,
-      ...invite,
+      ...toPublicInvite(invite),
     });
   } catch (error) {
     return NextResponse.json(
@@ -85,7 +97,7 @@ export async function POST(
     return NextResponse.json({
       actor,
       groupJoinRequests,
-      ...invite,
+      ...toPublicInvite(invite),
     });
   } catch (error) {
     return NextResponse.json(

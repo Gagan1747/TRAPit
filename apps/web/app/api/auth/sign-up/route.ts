@@ -11,6 +11,7 @@ import {
   signUpWithCognito,
 } from "../../../../lib/cognito";
 import { reconcileUnregisteredApportionRecordsForUser } from "../../../../lib/apportion-store";
+import { otpCooldownResponse, releaseOtpSend, reserveOtpSend } from "../../../../lib/otp-cooldown";
 import { recordTermsConsentForPhone } from "../../../../lib/terms-consent-store";
 
 function maskPhoneForLogs(phoneNumber: string | null) {
@@ -29,6 +30,8 @@ function maskPhoneForLogs(phoneNumber: string | null) {
 
 export async function POST(request: Request) {
   let phoneNumber: string | null = null;
+  let reservedPhone: string | null = null;
+  let otpSent = false;
 
   try {
     const body = (await request.json()) as {
@@ -54,6 +57,10 @@ export async function POST(request: Request) {
         { status: 400 },
       );
     }
+
+    const waitSeconds = reserveOtpSend(phoneNumber);
+    if (waitSeconds) return otpCooldownResponse(waitSeconds);
+    reservedPhone = phoneNumber;
 
     const result = await signUpWithCognito(phoneNumber, password, fullName);
     let deliveryDestination = result.CodeDeliveryDetails?.Destination ?? null;
@@ -81,6 +88,8 @@ export async function POST(request: Request) {
         { status: 502 },
       );
     }
+
+    otpSent = !result.UserConfirmed;
 
     await recordTermsConsentForPhone(phoneNumber);
     await reconcileUnregisteredApportionRecordsForUser({
@@ -136,6 +145,7 @@ export async function POST(request: Request) {
 
       try {
         const resend = await resendCognitoConfirmationCode(phoneNumber);
+        otpSent = true;
 
         console.info("[auth/sign-up] Existing account detected, resent confirmation code", {
           phoneSuffix: maskPhoneForLogs(phoneNumber),
@@ -178,5 +188,7 @@ export async function POST(request: Request) {
       { error: getCognitoErrorMessage(error) },
       { status: 400 },
     );
+  } finally {
+    if (reservedPhone && !otpSent) releaseOtpSend(reservedPhone);
   }
 }
